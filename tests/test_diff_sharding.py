@@ -168,7 +168,8 @@ class _Adapter:
     shape, so a test can tell exactly which path produced which call)."""
 
     def __init__(self, shard_findings=None, synthesis=None, bad_shards=(),
-                 default=None, shard_payload=None):
+                 default=None, shard_payload=None, shard_actions=None,
+                 shard_hard_gates=None):
         self.prompts = []
         self.calls = 0
         self.shard_findings = shard_findings or {}
@@ -178,6 +179,8 @@ class _Adapter:
         # builder: findings -> raw response text for a shard call
         self.shard_payload = shard_payload or (
             lambda fs: _engineering_payload(fs))
+        self.shard_actions = shard_actions or {}
+        self.shard_hard_gates = shard_hard_gates or {}
 
     async def chat(self, system, user, max_tokens=4096, temperature=0.1):
         self.calls += 1
@@ -191,7 +194,17 @@ class _Adapter:
         idx = len([p for p in self.prompts if "## SHARD " in p])
         if idx in self.bad_shards:
             return "GARBAGE, not json", {"total_tokens": 3}
-        return self.shard_payload(self.shard_findings.get(idx, [])), {"total_tokens": 11}
+        payload = self.shard_payload(self.shard_findings.get(idx, []))
+        if idx in self.shard_actions:
+            data = json.loads(payload)
+            data["recommended_actions"] = self.shard_actions[idx]
+            payload = json.dumps(data)
+        if idx in self.shard_hard_gates:
+            data = json.loads(payload)
+            data["decision"] = {"recommendation": "block", "confidence": 0.9}
+            data["hard_gate"] = self.shard_hard_gates[idx]
+            payload = json.dumps(data)
+        return payload, {"total_tokens": 11}
 
 
 #: `ReviewerSubAgent` floors the budget at 1000, so tests must stay above it or
@@ -259,6 +272,68 @@ def test_findings_are_the_deterministic_union_of_all_shards():
     assert "only in shard 1" in titles and "only in shard 2" in titles
     # findings come from the merge, not from the synthesis call
     assert rep.decision == "request_changes"
+
+
+def test_sharded_merged_p1_overrides_synthesis_approve():
+    finding = _finding("P1 only visible in shard", "a.py")
+    finding["severity"] = "P1"
+    adapter = _Adapter(
+        shard_findings={1: [finding]},
+        synthesis=_engineering_payload([], decision="approve", total=91),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert [f.severity for f in rep.findings] == ["P1"]
+    assert rep.decision == "request_changes"
+
+
+def test_sharded_merged_p0_overrides_synthesis_approve():
+    finding = _finding("P0 only visible in shard", "a.py")
+    finding["severity"] = "P0"
+    adapter = _Adapter(
+        shard_findings={1: [finding]},
+        synthesis=_engineering_payload([], decision="approve", total=91),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert [f.severity for f in rep.findings] == ["P0"]
+    assert rep.decision == "block"
+
+
+def test_shard_only_hard_gate_overrides_synthesis_approve():
+    synthesis = json.loads(_engineering_payload([], decision="approve"))
+    synthesis["hard_gate"] = {"triggered": False, "reason": "synthesis gate"}
+    gate = {"triggered": True, "reason": "shard gate"}
+    adapter = _Adapter(
+        shard_hard_gates={1: gate, 2: gate},
+        synthesis=json.dumps(synthesis),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert not rep.findings
+    assert rep.decision == "block"
+    assert rep.hard_gate == {
+        "triggered": True,
+        "reason": "shard gate; synthesis gate",
+    }
+
+
+def test_merged_hard_gate_reason_is_bounded():
+    synthesis = json.loads(_engineering_payload([], decision="approve"))
+    synthesis["hard_gate"] = {"triggered": False, "reason": "s" * 2500}
+    adapter = _Adapter(
+        shard_hard_gates={1: {"triggered": True, "reason": "shard gate"}},
+        synthesis=json.dumps(synthesis),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert rep.decision == "block"
+    assert "shard gate" in rep.hard_gate["reason"]
+    assert len(rep.hard_gate["reason"]) <= 2000
 
 
 def test_duplicate_findings_across_shards_are_deduplicated():
@@ -339,6 +414,8 @@ def test_shard_raising_is_isolated(monkeypatch):
     monkeypatch.setattr(reviewer, "_review_once", flaky)
     rep = asyncio.run(reviewer.execute({"issue": "i", "pr_title": "t", "pr_diff": BIG}))
     assert "exploded" in rep.summary.get("degraded_shards", "")
+    assert rep.decision == "request_changes"
+    assert rep.parse_error is None
 
 
 def test_sharding_disabled_restores_single_call():
@@ -465,7 +542,7 @@ def _findings_only_payload(findings, decision="request_changes", confidence=0.7)
     })
 
 
-def test_shard_prompt_asks_for_findings_only():
+def test_shard_prompt_asks_for_findings_and_verification_actions():
     approve = _engineering_payload([], decision="approve", total=90)
     adapter = _Adapter(default=approve, synthesis=approve)
     asyncio.run(_reviewer(adapter).execute({
@@ -474,6 +551,9 @@ def test_shard_prompt_asks_for_findings_only():
 
     assert "Output contract — this is a SHARD" in shard_prompt
     assert "Do NOT emit `scores`" in shard_prompt
+    assert ' "recommended_actions":' in shard_prompt
+    assert "Verification-only `recommended_actions` are preserved" in shard_prompt
+    assert "anything you put there is discarded" not in shard_prompt
     # the contract must come LAST: trailing instructions are the ones followed
     assert shard_prompt.rstrip().endswith("Output ONLY that JSON object.")
     # and a shard is not asked for the full 8-dimension review
@@ -497,6 +577,75 @@ def test_findings_only_shard_payload_still_parses_and_merges():
     # synthesis owns the global judgement
     assert rep.decision == "approve"
     assert rep.total_score == _dim_sum(GOOD_SCORES)
+
+
+def test_shard_actions_are_stably_deduped_and_merged_with_synthesis():
+    synthesis = json.loads(_engineering_payload([], decision="approve"))
+    synthesis["recommended_actions"] = ["shared verification", "synthesis verification"]
+    adapter = _Adapter(
+        shard_actions={
+            1: ["first shard verification", "shared verification"],
+            2: ["shared verification", "second shard verification"],
+        },
+        shard_payload=lambda fs: _findings_only_payload(fs),
+        synthesis=json.dumps(synthesis),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert rep.recommended_actions == [
+        "first shard verification",
+        "shared verification",
+        "second shard verification",
+        "synthesis verification",
+    ]
+
+
+def test_shard_actions_survive_without_synthesis():
+    adapter = _Adapter(
+        shard_actions={
+            1: ["first shard verification", "shared verification"],
+            2: ["shared verification", "second shard verification"],
+        },
+        shard_payload=lambda fs: _findings_only_payload(fs),
+        synthesis=None,
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert rep.recommended_actions == [
+        "first shard verification", "shared verification", "second shard verification"
+    ]
+
+
+def test_merged_actions_are_capped_at_twenty_with_summary_marker():
+    synthesis = json.loads(_engineering_payload([], decision="approve"))
+    synthesis["recommended_actions"] = [f"action {i}" for i in range(10, 23)]
+    adapter = _Adapter(
+        shard_actions={1: [f"action {i}" for i in range(12)]},
+        shard_payload=lambda fs: _findings_only_payload(fs),
+        synthesis=json.dumps(synthesis),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert rep.recommended_actions == [f"action {i}" for i in range(20)]
+    assert rep.summary["recommended_actions_truncated"] is True
+
+
+def test_merged_actions_are_truncated_to_five_hundred_chars_with_marker():
+    synthesis = json.loads(_engineering_payload([], decision="approve"))
+    synthesis["recommended_actions"] = ["t" * 550]
+    adapter = _Adapter(
+        shard_actions={1: ["s" * 550]},
+        shard_payload=lambda fs: _findings_only_payload(fs),
+        synthesis=json.dumps(synthesis),
+    )
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert rep.recommended_actions == ["s" * 500, "t" * 500]
+    assert rep.summary["recommended_actions_truncated"] is True
 
 
 def test_synthesis_owns_the_scores_even_when_a_shard_reports_its_own():

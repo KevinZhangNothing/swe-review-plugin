@@ -139,6 +139,47 @@ def test_message_reports_revise_failure_not_max_iterations():
     assert result.success is False
 
 
+def test_failed_revise_iteration_preserves_diagnostics_and_latest_error():
+    diagnostics = [{
+        "attempt": 1,
+        "phase": "repair",
+        "error": "hunk at line 4 is malformed",
+        "response_chars": 350,
+        "response_tail": "x" * 300,
+        "usage": {"total_tokens": 2},
+    }]
+
+    class DetailedFailure:
+        async def execute(self, **kw):
+            return {
+                "status": "failed",
+                "diff": "",
+                "title": "",
+                "body": "",
+                "changes_summary": "repair produced malformed hunk",
+                "parse_error": "hunk at line 4 is malformed",
+                "diagnostics": diagnostics,
+                "token_usage": {"total_tokens": 2},
+            }
+
+    loop = LoopSubAgent(
+        review_skill=_RequestChangesReview(),
+        revise_skill=DetailedFailure(),
+        verifier_skill=None,
+        max_iterations=5,
+    )
+    result = _run(loop, initial_pr={"diff": CANDIDATE})
+    failure = next(it for it in result.iterations if it.phase == "revise")
+
+    assert "repair produced malformed hunk" in failure.notes
+    assert "hunk at line 4 is malformed" in failure.notes
+    assert "diagnostics=1" in failure.notes
+    assert failure.audit["changes_summary"] == "repair produced malformed hunk"
+    assert failure.audit["parse_error"] == "hunk at line 4 is malformed"
+    assert failure.audit["diagnostics"] == diagnostics
+    assert len(failure.audit["diagnostics"][0]["response_tail"]) == 300
+
+
 def test_message_still_reports_max_iterations_when_actually_exhausted():
     loop = LoopSubAgent(review_skill=_RequestChangesReview(),
                         revise_skill=_OkRevise(), verifier_skill=None,
@@ -188,9 +229,9 @@ def _revise(adapter, **kw):
 
 
 def test_reviser_retries_after_unparseable_response():
-    adapter = _ScriptedAdapter(["this is not JSON at all", VALID])
+    adapter = _ScriptedAdapter(["this is not JSON at all", "bad repair", VALID])
     res = _revise(adapter)
-    assert adapter.calls == 2
+    assert adapter.calls == 3
     assert res.status == "success"
     assert res.diff.startswith("--- ")
 
@@ -203,9 +244,11 @@ def test_reviser_does_not_retry_when_first_attempt_succeeds():
 
 
 def test_reviser_gives_up_after_budget():
-    adapter = _ScriptedAdapter(["bad", "still bad", "never used"])
+    adapter = _ScriptedAdapter([
+        "bad", "bad repair", "still bad", "still bad repair", "never used",
+    ])
     res = _revise(adapter, max_regen_attempts=2)
-    assert adapter.calls == 2
+    assert adapter.calls == 4
     assert res.status == "failed"
     assert res.diff == ""
 

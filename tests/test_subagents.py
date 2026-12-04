@@ -445,6 +445,17 @@ def test_engineering_system_prompt_contract():
     assert '"total_score"' in sp and '"findings"' in sp and '"hard_gate"' in sp
 
 
+def test_engineering_prompt_separates_static_findings_from_verification_actions():
+    sp = engineering_prompt.system_prompt()
+    for marker in (
+        "只有静态代码证据已经证明的问题才能进入 findings",
+        "需要运行测试、执行程序或行为对比才能确认",
+        "不得作为 P0/P1 阻断依据",
+        "已有代码实证但需要测试强化的问题仍可作为 finding",
+    ):
+        assert marker in sp, f"missing: {marker}"
+
+
 def test_reviewer_execute_engineering_end_to_end():
     """ReviewerSubAgent(prompt_style='engineering') routes prompts and parses the
     engineering JSON contract end-to-end via a stub tool adapter."""
@@ -725,6 +736,39 @@ def test_hybrid_forwards_runtime_max_iterations():
     asyncio.run(loop.execute({"issue": "x", "strategy": "hybrid",
                               "max_iterations": 7}))
     assert captured["max_iter"] == 7
+
+
+def test_hybrid_fallback_accumulates_both_stages_token_usage():
+    import asyncio
+    from swe_review.subagents.loop_agent import LoopResult
+
+    loop = LoopSubAgent()
+
+    async def fake_bon(*args, **kwargs):
+        return LoopResult(
+            success=False, final_decision="reject", final_pr_diff="d1",
+            total_iterations=0, iterations=[],
+            token_usage_total={"prompt_tokens": 10, "completion_tokens": 20,
+                               "total_tokens": 30},
+            strategy="best_of_n", executed_strategy="best_of_n",
+        )
+
+    async def fake_rg(*args, **kwargs):
+        return LoopResult(
+            success=False, final_decision="request_changes", final_pr_diff="d1",
+            total_iterations=0, iterations=[],
+            token_usage_total={"prompt_tokens": 1, "completion_tokens": 2,
+                               "total_tokens": 3},
+            strategy="review_guided", executed_strategy="review_guided",
+        )
+
+    loop._run_best_of_n = fake_bon
+    loop._run_review_guided = fake_rg
+    result = asyncio.run(loop.execute({"issue": "x", "strategy": "hybrid"}))
+
+    assert result.token_usage_total == {
+        "prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33,
+    }
 
 
 def test_engineering_legacy_shape_fallback():
@@ -1157,6 +1201,102 @@ def _gen_payload(diff, rationale="fix", confidence=0.5):
             "rationale": rationale, "confidence": confidence}
 
 
+def test_best_of_n_approved_candidate_succeeds_without_verifier():
+    import asyncio
+
+    gen = _fake_gen_skill([_gen_payload("d1")])
+    rev = _fake_review_skill([("approve_with_suggestions", 0.9)])
+    loop = LoopSubAgent(review_skill=rev, generator_skill=gen,
+                        verifier_skill=None, strategy="best_of_n")
+    r = asyncio.run(loop.execute(
+        {"issue": "x", "strategy": "best_of_n", "n_best_of": 1}))
+
+    assert r.success is True
+    assert r.final_decision == "approve_with_suggestions"
+    assert r.final_pr_diff == "d1"
+    assert r.verification_status == "not_run"
+    assert "verifier not configured" in r.message
+    assert "verification not run" in r.message
+
+
+def test_best_of_n_no_approval_without_verifier_message_is_explicit():
+    import asyncio
+
+    gen = _fake_gen_skill([_gen_payload("d1")])
+    rev = _fake_review_skill([("request_changes", 0.9)])
+    loop = LoopSubAgent(review_skill=rev, generator_skill=gen,
+                        verifier_skill=None, strategy="best_of_n")
+    r = asyncio.run(loop.execute(
+        {"issue": "x", "strategy": "best_of_n", "n_best_of": 1}))
+
+    assert r.success is False
+    assert "no candidate approved" in r.message
+    assert "approved+verified" not in r.message
+    assert "verifier not configured" in r.message
+    assert "verification not run" in r.message
+
+
+def test_hybrid_success_message_preserves_missing_verifier_note():
+    import asyncio
+
+    gen = _fake_gen_skill([_gen_payload("d1")])
+    rev = _fake_review_skill([("approve", 0.9)])
+    loop = LoopSubAgent(review_skill=rev, generator_skill=gen,
+                        verifier_skill=None, strategy="hybrid")
+    r = asyncio.run(loop.execute(
+        {"issue": "x", "strategy": "hybrid", "n_best_of": 1}))
+
+    assert r.success is True
+    assert r.verification_status == "not_run"
+    assert "hybrid: best_of_n approved in 1 candidates" in r.message
+    assert "verifier not configured" in r.message
+    assert "verification not run" in r.message
+
+
+def test_best_of_n_approved_candidate_verifier_failure_is_verification_failed():
+    import asyncio
+
+    gen = _fake_gen_skill([_gen_payload("d1")])
+    rev = _fake_review_skill([("approve", 0.9)])
+    ver = _fake_verify_skill(set())
+    loop = LoopSubAgent(review_skill=rev, generator_skill=gen,
+                        verifier_skill=ver, strategy="best_of_n")
+    r = asyncio.run(loop.execute(
+        {"issue": "x", "strategy": "best_of_n", "n_best_of": 1}))
+
+    assert r.success is False
+    assert r.final_decision == "verification_failed"
+    assert r.final_pr_diff == "d1"
+    assert r.verification_status == "tests_failed"
+    assert ver.verified == ["d1"]
+
+
+def test_hybrid_fallback_seed_preserves_approved_diff_after_verify_failure():
+    import asyncio
+    from swe_review.subagents.loop_agent import LoopResult
+
+    gen = _fake_gen_skill([_gen_payload("d1")])
+    rev = _fake_review_skill([("approve", 0.9)])
+    ver = _fake_verify_skill(set())
+    loop = LoopSubAgent(review_skill=rev, generator_skill=gen,
+                        verifier_skill=ver, strategy="hybrid")
+    captured = {}
+
+    async def fake_review_guided(issue, repo_path, initial_pr, *args, **kwargs):
+        captured["seed_diff"] = initial_pr["diff"]
+        return LoopResult(
+            success=False, final_decision="request_changes",
+            final_pr_diff=initial_pr["diff"], total_iterations=0, iterations=[],
+            strategy="review_guided", executed_strategy="review_guided",
+        )
+
+    loop._run_review_guided = fake_review_guided
+    asyncio.run(loop.execute(
+        {"issue": "x", "strategy": "hybrid", "n_best_of": 1}))
+
+    assert captured["seed_diff"] == "d1"
+
+
 def test_best_of_n_verify_fail_falls_through_to_next_approved_candidate():
     """Bug fix: previously an approved candidate returned success=True even
     when verify FAILED. Now a failed verify falls through to the next
@@ -1176,6 +1316,24 @@ def test_best_of_n_verify_fail_falls_through_to_next_approved_candidate():
     assert r.final_pr_diff == "d2"
     assert ver.verified == ["d1", "d2"]  # evidence-first ordering by confidence
     assert "approved+verified" in r.message
+
+
+def test_best_of_n_approved_verify_failure_survives_rejected_verify_pass():
+    import asyncio
+
+    gen = _fake_gen_skill([_gen_payload("d1"), _gen_payload("d2")])
+    rev = _fake_review_skill([("approve", 0.9), ("request_changes", 0.8)])
+    ver = _fake_verify_skill({"d2"})
+    loop = LoopSubAgent(review_skill=rev, generator_skill=gen,
+                        verifier_skill=ver, strategy="best_of_n")
+    r = asyncio.run(loop.execute(
+        {"issue": "x", "strategy": "best_of_n", "n_best_of": 2}))
+
+    assert r.success is False
+    assert r.final_decision == "verification_failed"
+    assert r.final_pr_diff == "d2"
+    assert ver.verified == ["d1", "d2"]
+    assert "returning as evidence-ranked best" in r.message
 
 
 def test_best_of_n_rejected_candidates_verify_tiebreak():

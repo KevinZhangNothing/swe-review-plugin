@@ -259,7 +259,8 @@ class ReviseSkill:
 
     def __init__(self, tool_adapter=None, prompt_style: str = "concise",
                  feedback_level: str = "full_feedback",
-                 max_regen_attempts: int = 2):
+                 max_regen_attempts: int = 2, max_tokens: int = 4096,
+                 shard_budget_chars: int = 6000):
         self.tool = tool_adapter or BaseAdapter()
         self.prompt_style = prompt_style
         self.feedback_level = feedback_level
@@ -268,6 +269,8 @@ class ReviseSkill:
             prompt_style=prompt_style,
             feedback_level=feedback_level,
             max_regen_attempts=max_regen_attempts,
+            max_tokens=max_tokens,
+            shard_budget_chars=shard_budget_chars,
         )
 
     async def execute(

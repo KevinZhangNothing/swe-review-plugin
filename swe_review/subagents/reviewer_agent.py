@@ -69,6 +69,9 @@ FINDING_TO_DEFECT_SEVERITY = {
 DECISION_APPROVING = ("approve", "approve_with_suggestions")
 DECISION_REJECTING = ("request_changes", "block")
 DECISION_CHOICES = DECISION_APPROVING + DECISION_REJECTING
+RECOMMENDED_ACTIONS_LIMIT = 20
+RECOMMENDED_ACTION_CHARS_LIMIT = 500
+HARD_GATE_REASON_CHARS_LIMIT = 2000
 
 # Engineering scoring dimensions live in `engineering_prompt`, which renders them
 # into the output contract; re-exported here because callers (and tests) import
@@ -980,6 +983,9 @@ class ReviewerSubAgent:
         # findings, but the merged report stays untrusted so the loop's
         # withhold-approve gate keeps holding.
         merged_findings = merge_findings([r.findings for r in reports])
+        shard_actions = list(dict.fromkeys(
+            action for report in reports for action in report.recommended_actions
+        ))
         untrusted = [r for r in reports if r.truncated_repair]
 
         synthesis, synth_usage = await self._synthesize_shards(
@@ -996,6 +1002,25 @@ class ReviewerSubAgent:
             base.aggregation_mode = "synthesis"
         base.findings = merged_findings
         base.defects = [f.to_defect() for f in merged_findings]
+        base.hard_gate = _merge_hard_gates(
+            [report.hard_gate for report in reports] + [base.hard_gate]
+        )
+        base.decision = _enforce_decision_invariant(
+            base.decision, merged_findings, base.hard_gate
+        )
+        if failed and base.decision in DECISION_APPROVING:
+            base.decision = "request_changes"
+        merged_actions = list(dict.fromkeys(
+            shard_actions + base.recommended_actions
+        ))
+        actions_truncated = (
+            len(merged_actions) > RECOMMENDED_ACTIONS_LIMIT
+            or any(len(action) > RECOMMENDED_ACTION_CHARS_LIMIT
+                   for action in merged_actions)
+        )
+        base.recommended_actions = list(dict.fromkeys(
+            action[:RECOMMENDED_ACTION_CHARS_LIMIT] for action in merged_actions
+        ))[:RECOMMENDED_ACTIONS_LIMIT]
         base.token_usage = token_usage
         base.prompt_style = "engineering"
         base.exploration_steps = 0
@@ -1003,6 +1028,8 @@ class ReviewerSubAgent:
         # `raw_response` is not part of `to_dict()`, so writing it there made the
         # shard plan invisible in every serialized report.
         base.summary = dict(base.summary or {})
+        if actions_truncated:
+            base.summary["recommended_actions_truncated"] = True
         base.summary["sharded_review"] = (
             f"{len(shards)} shards ({sum(1 for s in shards if s.oversized)} oversized), "
             f"{len(reports)} usable, {len(failed)} failed, "
@@ -1641,6 +1668,35 @@ def _is_empty_review_payload(data: Dict[str, Any]) -> bool:
     return True
 
 
+def _merge_hard_gates(hard_gates: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """OR shard gates and retain stable, deduplicated, bounded provenance."""
+    triggered = False
+    reasons: List[str] = []
+    for gate in hard_gates:
+        if not isinstance(gate, dict):
+            continue
+        triggered = triggered or bool(gate.get("triggered"))
+        reason = str(gate.get("reason", "") or "")
+        if reason:
+            reasons.append(reason)
+    return {
+        "triggered": triggered,
+        "reason": "; ".join(dict.fromkeys(reasons))[:HARD_GATE_REASON_CHARS_LIMIT],
+    }
+
+
+def _enforce_decision_invariant(
+    decision: str, findings: List[Finding], hard_gate: Dict[str, Any]
+) -> str:
+    """Apply the engineering P0/P1/Hard Gate rules to any report shape."""
+    severities = {finding.severity for finding in findings}
+    if hard_gate.get("triggered") or "P0" in severities:
+        return "block"
+    if "P1" in severities and decision in DECISION_APPROVING:
+        return "request_changes"
+    return decision
+
+
 def _parse_engineering_payload(data: Dict[str, Any], token_usage) -> ReviewReport:
     """Parse the engineering-style STRICT JSON payload (scores + P0-P4 findings).
 
@@ -1713,16 +1769,8 @@ def _parse_engineering_payload(data: Dict[str, Any], token_usage) -> ReviewRepor
     hard_gate.setdefault("triggered", False)
     hard_gate.setdefault("reason", "")
 
-    # Consistency guards: enforce the prompt's own decision rules even when the
-    # model output is internally inconsistent.
-    #   - hard gate triggered          ⇒ block
-    #   - any P0 finding present       ⇒ block   (P0 must block merge)
-    #   - any P1 finding + approving   ⇒ request_changes
-    severities = {f.severity for f in findings}
-    if hard_gate.get("triggered") or "P0" in severities:
-        decision = "block"
-    elif "P1" in severities and decision in DECISION_APPROVING:
-        decision = "request_changes"
+    # Enforce the same invariant after a normal parse and after shard merge.
+    decision = _enforce_decision_invariant(decision, findings, hard_gate)
 
     defects = [f.to_defect() for f in findings]
 

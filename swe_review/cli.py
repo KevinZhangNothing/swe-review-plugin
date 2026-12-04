@@ -155,7 +155,9 @@ async def _cmd_revise(args) -> None:
     tool = _adapter_from_args(args)
     skill = ReviseSkill(tool_adapter=tool, prompt_style=args.prompt_style,
                           feedback_level=args.feedback_level,
-                          max_regen_attempts=args.max_regen_attempts)
+                          max_regen_attempts=args.max_regen_attempts,
+                          max_tokens=args.revise_max_tokens,
+                          shard_budget_chars=args.revise_shard_budget)
     report = json.loads(_read(args.review_report))
     res = await skill.execute(
         issue=args.issue,
@@ -180,7 +182,9 @@ async def _cmd_loop(args) -> None:
                          shard_concurrency=args.shard_concurrency)
     revise = ReviseSkill(tool_adapter=tool, prompt_style=args.prompt_style,
                           feedback_level=args.feedback_level,
-                          max_regen_attempts=args.max_regen_attempts)
+                          max_regen_attempts=args.max_regen_attempts,
+                          max_tokens=args.revise_max_tokens,
+                          shard_budget_chars=args.revise_shard_budget)
     generate = GenerateSkill(tool_adapter=tool)
     verify = VerifySkill(repo_path=args.repo_path, config=_build_check_config(args))
     loop = LoopSkill(
@@ -360,6 +364,14 @@ def _add_shard_args(p) -> None:
                         f"{DEFAULT_SHARD_CONCURRENCY})")
 
 
+def _add_revise_limit_args(p) -> None:
+    p.add_argument("--revise-max-tokens", type=int, default=4096,
+                   help="maximum reviser response tokens (default: 4096; adapter support varies)")
+    p.add_argument("--revise-shard-budget", type=int, default=6000,
+                   help="per-file-shard reviser diff budget in characters; 0 disables "
+                        "sharding (default: 6000)")
+
+
 def _add_tool_arg(p) -> None:
     """`--tool` is registry-driven (single source of truth: swe_review/tools).
 
@@ -443,6 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_tool_arg(p_rvs)
     _add_host_args(p_rvs)
     _add_timeout_arg(p_rvs)
+    _add_revise_limit_args(p_rvs)
     p_rvs.add_argument("--prompt-style", default="concise",
                        choices=["engineering", "concise", "detailed"],
                        help="engineering is routed to the detailed revision prompt.")
@@ -468,6 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_tool_arg(p_loop)
     _add_host_args(p_loop)
     _add_shard_args(p_loop)
+    _add_revise_limit_args(p_loop)
     p_loop.add_argument("--prompt-style", default="engineering",
                         choices=["engineering", "concise", "detailed"])
     p_loop.add_argument("--feedback-level", default="full_feedback",

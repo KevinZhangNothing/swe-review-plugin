@@ -428,11 +428,27 @@ class LoopSubAgent:
                                         prompt_style=prompt_style,
                                         feedback_level=feedback_level)
             if not new_pr or not new_pr.get("diff"):
-                why = (new_pr or {}).get("status") or "no_output"
-                accum_usage(token_total, (new_pr or {}).get("token_usage"))
-                iterations.append(self._mk_iter(
-                    i, "revise", "failed", 0.0, 0,
-                    notes=f"empty diff (revise status={why})"))
+                failed_pr = new_pr or {}
+                why = failed_pr.get("status") or "no_output"
+                summary = failed_pr.get("changes_summary", "")
+                parse_error = failed_pr.get("parse_error")
+                diagnostics = failed_pr.get("diagnostics") or []
+                accum_usage(token_total, failed_pr.get("token_usage"))
+                notes = [
+                    f"empty diff (revise status={why})",
+                    f"changes_summary={summary}",
+                    f"diagnostics={len(diagnostics)}",
+                ]
+                if parse_error:
+                    notes.insert(2, f"parse_error={parse_error}")
+                failed_iter = self._mk_iter(
+                    i, "revise", "failed", 0.0, 0, notes="; ".join(notes))
+                failed_iter.audit = {
+                    "changes_summary": summary,
+                    "parse_error": parse_error,
+                    "diagnostics": diagnostics,
+                }
+                iterations.append(failed_iter)
                 # Report the real reason: claiming "max iterations reached" here
                 # was actively misleading — the loop stopped after ONE review
                 # because the reviser returned nothing.
@@ -489,9 +505,10 @@ class LoopSubAgent:
         its own explorer — pure redundancy for the same repo + issue).
         Wave 2+: serial expansion, one candidate at a time, fed a compact
         failure memory of everything rejected so far.
-        Adjudication is evidence-first: an approved candidate only succeeds
-        when verify passes; review confidence is used for ordering, never as
-        a substitute for executable evidence.
+        Adjudication is evidence-first: with a configured verifier, an approved
+        candidate only succeeds when verify passes; review confidence is used for
+        ordering, never as a substitute for executable evidence. Without a verifier,
+        the no-verifier policy matches review_guided and reports ``not_run``.
 
         An explicit ``initial_pr`` skips generation entirely — same contract as
         ``_run_hybrid`` and ``--initial-pr-diff``: "review/revise THIS candidate".
@@ -640,6 +657,7 @@ class LoopSubAgent:
         # ---- Adjudication: evidence-first ----
         resolve_rate = 0.0
         verification_status = "not_run"
+        approved_verification_failed = False
         approved = sorted((c for c in candidates if c["approved"]),
                           key=lambda c: -c["confidence"])
         for c in approved:
@@ -654,7 +672,21 @@ class LoopSubAgent:
                 vit.audit = _verify_audit(rr)
                 iterations.append(vit)
                 resolve_rate = max(resolve_rate, rr["resolve_rate"])
-            if rr and rr["passed"]:
+                if not rr["passed"]:
+                    approved_verification_failed = True
+            if rr is None:
+                return LoopResult(
+                    success=True, final_decision=c["decision"],
+                    final_pr_diff=c["pr"].get("diff", ""),
+                    total_iterations=len(iterations), iterations=iterations,
+                    resolve_rate=resolve_rate, token_usage_total=token_total,
+                    strategy="best_of_n",
+                    executed_strategy="best_of_n",
+                    verification_status="not_run",
+                    message=(f"candidate {c['idx']}/{len(candidates)} approved; "
+                             "verifier not configured — verification not run"),
+                )
+            if rr["passed"]:
                 return LoopResult(
                     success=True, final_decision=c["decision"],
                     final_pr_diff=c["pr"].get("diff", ""),
@@ -671,7 +703,8 @@ class LoopSubAgent:
         # as the final diff but does NOT flip success (review was not passed).
         rest = sorted((c for c in candidates if not c["approved"]),
                       key=lambda c: -c["confidence"])
-        best_diff = rest[0]["pr"]["diff"] if rest else ""
+        best_diff = (rest[0]["pr"]["diff"] if rest else
+                     approved[0]["pr"].get("diff", "") if approved else "")
         for c in rest[:2]:
             if not c["pr"].get("diff"):
                 continue
@@ -688,7 +721,9 @@ class LoopSubAgent:
                 resolve_rate = max(resolve_rate, rr["resolve_rate"])
             if rr and rr["passed"]:
                 return LoopResult(
-                    success=False, final_decision="reject",
+                    success=False,
+                    final_decision=("verification_failed" if approved_verification_failed
+                                    else "reject"),
                     final_pr_diff=c["pr"]["diff"],
                     total_iterations=len(iterations), iterations=iterations,
                     resolve_rate=resolve_rate, token_usage_total=token_total,
@@ -700,13 +735,18 @@ class LoopSubAgent:
                 )
 
         return LoopResult(
-            success=False, final_decision="reject",
+            success=False,
+            final_decision=("verification_failed" if approved_verification_failed
+                            else "reject"),
             final_pr_diff=best_diff, total_iterations=len(iterations),
             iterations=iterations, resolve_rate=resolve_rate,
             token_usage_total=token_total, strategy="best_of_n",
                     executed_strategy="best_of_n",
             verification_status=verification_status,
-            message=f"no candidate approved+verified in {len(candidates)}",
+            message=(f"no candidate approved in {len(candidates)}; "
+                     "verifier not configured — verification not run"
+                     if not self.verifier_skill else
+                     f"no candidate approved+verified in {len(candidates)}"),
         )
 
     # ==================================================================
@@ -757,7 +797,8 @@ class LoopSubAgent:
         if bon.success:
             # `bon.executed_strategy` already says "best_of_n" (set by
             # `_run_best_of_n`); `execute` records the requested "hybrid".
-            bon.message = f"hybrid: best_of_n approved in {n} candidates"
+            bon.message = (f"hybrid: best_of_n approved in {n} candidates; "
+                           f"{bon.message}")
             return bon
         # 用 best candidate 作为初始 PR，跑 review_guided
         seed_pr = {"diff": bon.final_pr_diff, "title": "Hybrid seed", "body": ""}
@@ -769,6 +810,10 @@ class LoopSubAgent:
                                            test_runner=test_runner)
         # `rg.executed_strategy` already says "review_guided" (set by
         # `_run_review_guided`); `execute` records the requested "hybrid".
+        if bon.token_usage_total:
+            if rg.token_usage_total is None:
+                rg.token_usage_total = {}
+            accum_usage(rg.token_usage_total, bon.token_usage_total)
         rg.iterations = bon.iterations + rg.iterations
         rg.total_iterations = len(rg.iterations)
         rg.message = f"hybrid: best_of_n failed → review_guided took over; {rg.message}"
@@ -829,6 +874,8 @@ class LoopSubAgent:
                     "diff": d.get("diff", ""),
                     "changes_summary": d.get("changes_summary", ""),
                     "status": d.get("status", ""),
+                    "parse_error": d.get("parse_error"),
+                    "diagnostics": list(d.get("diagnostics") or []),
                     "token_usage": d.get("token_usage")}
         return None
 

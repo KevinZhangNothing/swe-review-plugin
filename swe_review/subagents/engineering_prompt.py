@@ -355,6 +355,12 @@ def system_prompt(languages: Optional[Iterable[str]] = None) -> str:
         "输出任何 Finding 前必须确认：理解了修改上下文；看过相关调用方/被调用方；了解"
         "项目现有 Pattern；问题真实存在；有代码证据；有实际工程影响；不是个人偏好；"
         "清楚不修改的成本；Severity 合理；真的值得开发者处理。无法证明则**不要报告**。\n\n"
+        "# 十二之一、静态实证与待验证事项分流\n\n"
+        "只有静态代码证据已经证明的问题才能进入 findings。需要运行测试、执行程序或行为对比"
+        "才能确认且当前无代码实证的事项，必须写入 recommended_actions；不得作为 finding，"
+        "也不得作为 P0/P1 阻断依据。已有代码实证但需要测试强化的问题仍可作为 finding，"
+        "并可在 recommended_actions 中补充测试建议。不得按关键词过滤 findings；未知 "
+        "severity 仍归一为 P1，P0/P1 门禁不得放宽。\n\n"
         "# 十三、Decision 规则\n\n"
         "- **APPROVE**：无重要质量问题、设计合理、风险可接受、维护性良好（无 P0/P1，"
         "且总分 ≥ 80）。\n"
@@ -646,10 +652,11 @@ _FULL_TASK_SECTION = (
 def _shard_task_section() -> str:
     """Task + output contract for ONE shard.
 
-    Deliberately NARROWER than the full contract. A shard's scores, summary,
-    whats_good and recommended_actions are all discarded by the caller — a global
-    synthesis step decides them from the union of every shard's findings. Asking
-    for them anyway multiplied completion tokens ~6x (13.6k vs 2.3k on a real
+    Deliberately NARROWER than the full contract. A shard's scores, summary and
+    whats_good are discarded by the caller — a global synthesis step decides them
+    from the union of every shard's findings. Verification-only recommended_actions
+    are preserved and stably merged. Asking for the global fields anyway multiplied
+    completion tokens ~6x (13.6k vs 2.3k on a real
     run), which ate the entire benefit of running the shards in parallel and made
     the sharded review *slower* than one call. Placed last on purpose: the
     trailing instruction is the one models follow.
@@ -666,10 +673,13 @@ def _shard_task_section() -> str:
         '{"decision": {"recommendation": "approve|approve_with_suggestions|'
         'request_changes|block", "confidence": 0.0-1.0},\n'
         ' "findings": [ ...the normal finding shape... ],\n'
+        ' "recommended_actions": ["verification-only follow-up"],\n'
         ' "hard_gate": {"triggered": false, "reason": ""}}\n\n'
-        "Do NOT emit `scores`, `total_score`, `summary`, `whats_good` or "
-        "`recommended_actions`. A later synthesis step decides every one of those "
-        "from the findings of ALL shards, so anything you put there is discarded — "
-        "it only makes the review slower and more expensive.\n\n"
+        "Do NOT emit `scores`, `total_score`, `summary` or `whats_good`. A later "
+        "synthesis step decides those global fields from the findings of ALL shards. "
+        "Verification-only `recommended_actions` are preserved: the caller stably "
+        "deduplicates them across usable shards and merges them with synthesis actions. "
+        "Do not place concerns that lack static code evidence in `findings` or use them "
+        "as P0/P1 blockers.\n\n"
         "Output ONLY that JSON object."
     )

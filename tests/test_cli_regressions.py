@@ -621,3 +621,91 @@ def test_generate_explore_with_evidence_is_not_degraded(tmp_path):
         .explore("unique_marker_fn returns wrong value", str(tmp_path)))
     assert result["related_files"] or result["files_modified"]
     assert "exploration_degraded" not in result
+
+
+
+# ---------------------------------------------------------------------------
+# Reviser output and sharding limits
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", ["revise", "loop"])
+def test_revise_limits_have_cli_defaults(command):
+    argv = [command, "--issue", "i", "--tool", "shell"]
+    if command == "revise":
+        argv += ["--pr-diff", "-", "--review-report", "-"]
+    args = build_parser().parse_args(argv)
+    assert args.revise_max_tokens == 4096
+    assert args.revise_shard_budget == 6000
+
+
+@pytest.mark.parametrize("command", ["revise", "loop"])
+def test_revise_limits_parse_on_revise_and_loop(command):
+    argv = [
+        command, "--issue", "i", "--tool", "shell",
+        "--revise-max-tokens", "123", "--revise-shard-budget", "0",
+    ]
+    if command == "revise":
+        argv += ["--pr-diff", "-", "--review-report", "-"]
+    args = build_parser().parse_args(argv)
+    assert args.revise_max_tokens == 123
+    assert args.revise_shard_budget == 0
+
+
+def test_revise_command_forwards_limits(monkeypatch, tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from swe_review.cli import _cmd_revise
+
+    made = []
+
+    class RecordingRevise:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            made.append(self)
+
+        async def execute(self, **kwargs):
+            return SimpleNamespace(payload={})
+
+    monkeypatch.setattr("swe_review.ReviseSkill", RecordingRevise)
+    diff_path = tmp_path / "change.diff"
+    report_path = tmp_path / "report.json"
+    diff_path.write_text("")
+    report_path.write_text("{}")
+    args = build_parser().parse_args([
+        "revise", "--issue", "i", "--tool", "shell",
+        "--pr-diff", str(diff_path), "--review-report", str(report_path),
+        "--revise-max-tokens", "123", "--revise-shard-budget", "0",
+    ])
+    asyncio.run(_cmd_revise(args))
+    assert made[0].kwargs["max_tokens"] == 123
+    assert made[0].kwargs["shard_budget_chars"] == 0
+
+
+def test_loop_command_forwards_revise_limits(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from swe_review.cli import _cmd_loop
+
+    made = []
+
+    class RecordingRevise:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            made.append(self)
+
+    class RecordingLoop:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def execute(self, **kwargs):
+            return SimpleNamespace(payload={})
+
+    monkeypatch.setattr("swe_review.ReviseSkill", RecordingRevise)
+    monkeypatch.setattr("swe_review.LoopSkill", RecordingLoop)
+    args = build_parser().parse_args([
+        "loop", "--issue", "i", "--tool", "shell",
+        "--revise-max-tokens", "123", "--revise-shard-budget", "0",
+    ])
+    asyncio.run(_cmd_loop(args))
+    assert made[0].kwargs["max_tokens"] == 123
+    assert made[0].kwargs["shard_budget_chars"] == 0

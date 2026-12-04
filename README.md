@@ -623,17 +623,23 @@ swe-review review    --issue ... --pr-diff ... [--tool {auto|claude-code|cursor|
                      [--shard-concurrency 4]
 
 swe-review revise    --issue ... --pr-diff ... [--tool ...] \
-                     --review-report ... [--feedback-level full_feedback] [--timeout 1200]
+                     --review-report ... [--feedback-level full_feedback] [--timeout 1200] \
+                     [--revise-max-tokens 4096] [--revise-shard-budget 6000]
 
 swe-review loop      --issue ... --repo-path . [--tool ...] \
                      [--strategy hybrid] [--max-iterations 5] [--n-best-of 3] [--timeout 600] \
                      [--sandbox|--no-sandbox] [--no-shard] [--shard-budget 400000] \
-                     [--shard-concurrency 4]
+                     [--shard-concurrency 4] [--revise-max-tokens 4096] \
+                     [--revise-shard-budget 6000]
 
 swe-review verify    --pr-diff ... \
                      [--repo-path .] [--sandbox|--no-sandbox] [--test-info ...] [--oracle ...] \
                      [--test-runner "python -m pytest {test} -q"]
 ```
+
+`revise` 与 `loop` 的 `--revise-max-tokens` 控制单次修订响应上限（默认 4096），实际是否生效取决于 adapter 是否支持该参数。`--revise-shard-budget` 默认 6000 字符：多文件长 diff 超预算时复用文件级 `plan_shards` 顺序修订，0 表示禁用；单文件即使超预算也独立处理，绝不拆 hunk。每片保留完整 issue 与全部 defects，只允许修改本片文件，且必须逐一返回本片每个原文件（即使内容不变）；越界、遗漏、重复或任一片最终失败都会返回 `status=failed` 和空 diff，全部成功后按原顺序合并并再次校验。
+
+每次 generate 的 JSON 语法解析失败都会在同 attempt 内触发至多一次 repair；repair 只能修 JSON 语法，不得编造缺失代码。well-formed JSON 中的 malformed diff 或 scope 越界不做 repair，直接 fresh regen；重试会携带最新校验错误并改变 prompt，避免 Pi 等后端命中缓存后反复返回同一份坏 diff。`diagnostics` 记录各次 generate/repair 的 attempt、错误、响应长度、最多 300 字符的响应尾部与单次 usage，`token_usage` 累计所有原始、修复和重试调用。
 
 `--tool` 默认 **`auto`**：按 `claude-code → cursor → opencode → pi` 的顺序，选第一个
 在 `$PATH` 上真实可解析的 CLI。探测只查二进制可用性、不发网络请求、不打试探 prompt，
