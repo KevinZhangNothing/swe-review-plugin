@@ -43,10 +43,10 @@ approve ? merge : next iteration (≤ max_iterations)
 
 | Adapter | CLI binary | Discovery | 安装策略 |
 |--------|-----------|-----------|---------|
-| `ClaudeCodeAdapter` | `claude` | `~/.claude/skills/`（OpenCode 共享） | `install.sh` 复制 |
-| `CursorAdapter` | `agent` | — | `install.sh` 检测 PATH |
-| `OpenCodeAdapter` | `opencode` | `~/.claude/skills/` + opencode.json | 自动 |
-| `PiAdapter` | `pi` | `~/.pi/agent/skills/<name>/SKILL.md` | `install.sh` 复制 + `install-skills` 子命令 |
+| `ClaudeCodeAdapter` | `claude` | `~/.claude/skills/`（不支持 `~/.agents/`） | `install.sh` 软链 |
+| `CursorAdapter` | `agent` | `~/.agents/skills/` | `install.sh` 软链 |
+| `OpenCodeAdapter` | `opencode` | `~/.agents/skills/` | `install.sh` 软链 |
+| `PiAdapter` | `pi` | `~/.agents/skills/<name>/SKILL.md` | `install.sh` 软链 + `install-skills` 子命令 |
 | `HostAdapter` | (无) | — | `--tool host`：prompt 落盘，由当前 agent 自己回答（见 docs/adapters.md） |
 
 ## 5. 测试 & 验证

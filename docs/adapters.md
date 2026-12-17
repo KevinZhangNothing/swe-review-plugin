@@ -8,8 +8,8 @@
 |--------|-----------|-------------|-----|
 | `ClaudeCodeAdapter` | `claude` | `claude -p --output-format json ...` | 解析 `--output-format json` 为 token 用量 |
 | `CursorAdapter`     | `agent` | `agent --print --trust ...` | Cursor 终端 agent headless |
-| `OpenCodeAdapter`   | `opencode` | `opencode run ...` | 自动读 `~/.claude/skills/` |
-| `PiAdapter`         | `pi` | `pi --mode print --no-tools --no-skills … --system-prompt <sys> -p <user>` | 纯文本生成：`--no-tools` 加上关闭全部扩展/技能/上下文注入，避免模型在大 prompt 下输出 `<tool_call>`。SKILL.md 由 `install_skills()` 复制/软链到 `~/.pi/agent/skills/swe-review/`，**不**通过 `--skill` 旗标 |
+| `OpenCodeAdapter`   | `opencode` | `opencode run ...` | 原生读 `~/.agents/skills/` |
+| `PiAdapter`         | `pi` | `pi --mode print --no-tools --no-skills … --system-prompt <sys> -p <user>` | 纯文本生成：`--no-tools` 加上关闭全部扩展/技能/上下文注入，避免模型在大 prompt 下输出 `<tool_call>`。SKILL.md 由 `install_skills()` 复制/软链到 `~/.agents/skills/swe-review-*/`，**不**通过 `--skill` 旗标 |
 | `HostAdapter`       | (无) | — | **不 spawn 任何 CLI**：把 prompt 写到磁盘，由「正在运行的 agent」自己回答（见下） |
 | `ShellTools`        | (无) | — | 占位 JSON，无 LLM 调用，仅离线测试 |
 
@@ -63,7 +63,7 @@ text, tok = await adapter.chat(system=..., user=..., max_tokens=4096, temperatur
 ```python
 from swe_review import PiAdapter
 a = PiAdapter()  # skills_source_dir 省略 → 自动解析（见下）
-await a.install_skills()  # 写到 ~/.pi/agent/skills/swe-review/<name>/
+await a.install_skills()  # 写到 ~/.agents/skills/<name>/（swe-review-*，扁平布局）
 ```
 
 `skills_source_dir=None` 时的解析顺序（结果恒为绝对路径，与 CWD 无关）：
@@ -83,6 +83,10 @@ CLI 等价：`swe-review install-skills [--source ...]`，默认同样走上述�
 显式传 `--source` 时以传入值为准（相对路径会按 CWD 解析，请自备绝对路径）。
 源目录里没有任何含 `SKILL.md` 的子目录时，命令**以退出码 1 失败** ——
 此前默认值是并不存在的 `skills_md/`，安装 0 个 skill 却仍返回 0。
+
+默认目标根目录是 `~/.agents/skills/`（Pi 原生支持；按约定支持 `~/.agents/` 的工具
+只走共享目录，不再写 `~/.pi/agent/skills/`）。`--skills-dir` 可覆盖，旧参数名
+`--pi-skills-dir` 作为别名保留。
 
 ## 怎么写一个新的 Adapter（假设未来要支持 Codex CLI）
 

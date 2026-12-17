@@ -1045,16 +1045,16 @@ def test_empty_review_payload_triggers_internal_repair():
         "summary": {"problem": "p", "solution": "s", "overall_assessment": "ok"},
         "findings": [],
         "scores": {
-            "design_quality": {"score": 1, "reason": ""},
-            "maintainability": {"score": 1, "reason": ""},
-            "consistency": {"score": 1, "reason": ""},
-            "simplicity": {"score": 1, "reason": ""},
-            "readability": {"score": 1, "reason": ""},
-            "testability": {"score": 1, "reason": ""},
-            "risk": {"score": 1, "reason": ""},
-            "change_scope": {"score": 1, "reason": ""},
+            "design_quality": {"score": 20, "reason": ""},
+            "maintainability": {"score": 15, "reason": ""},
+            "consistency": {"score": 15, "reason": ""},
+            "simplicity": {"score": 10, "reason": ""},
+            "readability": {"score": 10, "reason": ""},
+            "testability": {"score": 10, "reason": ""},
+            "risk": {"score": 10, "reason": ""},
+            "change_scope": {"score": 10, "reason": ""},
         },
-        "total_score": 8,
+        "total_score": 100,
         "hard_gate": {"triggered": False, "reason": ""},
     }
 
@@ -1080,7 +1080,7 @@ def test_empty_review_payload_triggers_internal_repair():
     assert "failed to parse" in stub.calls[1].lower() or "json" in stub.calls[1].lower()
     assert report.parse_error is None
     assert report.decision == "approve"
-    assert report.total_score == 8.0
+    assert report.total_score == 100.0
 
 
 def test_unparseable_review_retries_fresh_calls():
@@ -1096,16 +1096,16 @@ def test_unparseable_review_retries_fresh_calls():
         "summary": {"problem": "p", "solution": "s", "overall_assessment": "ok"},
         "findings": [],
         "scores": {
-            "design_quality": {"score": 1, "reason": ""},
-            "maintainability": {"score": 1, "reason": ""},
-            "consistency": {"score": 1, "reason": ""},
-            "simplicity": {"score": 1, "reason": ""},
-            "readability": {"score": 1, "reason": ""},
-            "testability": {"score": 1, "reason": ""},
-            "risk": {"score": 1, "reason": ""},
-            "change_scope": {"score": 1, "reason": ""},
+            "design_quality": {"score": 20, "reason": ""},
+            "maintainability": {"score": 15, "reason": ""},
+            "consistency": {"score": 15, "reason": ""},
+            "simplicity": {"score": 10, "reason": ""},
+            "readability": {"score": 10, "reason": ""},
+            "testability": {"score": 10, "reason": ""},
+            "risk": {"score": 10, "reason": ""},
+            "change_scope": {"score": 10, "reason": ""},
         },
-        "total_score": 8,
+        "total_score": 100,
         "hard_gate": {"triggered": False, "reason": ""},
     }
 

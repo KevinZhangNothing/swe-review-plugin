@@ -13,12 +13,13 @@ Generate → Review → (Revise | Regenerate) → Verify 主流程：
 
 import json
 import asyncio
+import re
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 
-from .reviewer_agent import DECISION_APPROVING
+from .reviewer_agent import DECISION_APPROVING, DECISION_REJECTING
 from ..tools.decisions import choose_revision_action, findings_digest
 from ..tools.base import accum_usage
 from ..tools.host_adapter import HostTurnRequired  # noqa: F401  (re-exported)
@@ -116,7 +117,105 @@ def _review_audit(rev: Dict[str, Any]) -> Dict[str, Any]:
     unver = (rev.get("summary") or {}).get("unverified_high_severity")
     if unver:
         audit["unverified_high_severity"] = unver
+    rr = rev.get("re_review")
+    if isinstance(rr, dict) and rr:
+        audit["re_review"] = {
+            key: rr.get(key) for key in (
+                "prior_blocking_count", "checked", "skipped", "cleared",
+                "refuted", "still_present", "downgraded", "unverified",
+                "decision_before", "decision_after",
+            ) if key in rr
+        }
     return audit
+
+
+def _blocking_key(finding: Dict[str, Any]) -> tuple:
+    """Stable-enough identity for a blocking finding across revisions.
+
+    Uses file PATH (not the line number), normalized title AND an observation
+    prefix: a revision that shifts a line must not create a second ledger entry
+    for the same blocker, while two distinct issues that share a title in the
+    same file must not collide into one slot.
+    """
+    loc = finding.get("location")
+    if isinstance(loc, dict):
+        loc_text = str(loc.get("path") or "")
+    else:
+        loc_text = str(loc or "").strip()
+        # Grounding appends annotations after the line (e.g. "path:12 [verified]");
+        # strip them before dropping the line range, or a shifted line never
+        # matches its prior ledger entry.
+        loc_text = re.sub(r"\s+\[[^\]]*\]$", "", loc_text)
+        loc_text = re.sub(r":\d+(?:-\d+)?$", "", loc_text)
+    title = re.sub(r"\s+", " ", str(finding.get("title") or "").strip().lower())[:70]
+    observation = re.sub(r"\s+", " ",
+                         str(finding.get("observation") or "").strip().lower())[:80]
+    return (loc_text.strip().lower(), title, observation)
+
+
+def _blocking_entry(finding: Dict[str, Any], fid: str) -> Dict[str, Any]:
+    """Compact snapshot of a P0/P1 finding for the next closure check."""
+    def text(key: str) -> str:
+        value = finding.get(key, "")
+        return (value if isinstance(value, str) else str(value or ""))[:2000]
+
+    return {
+        "id": fid,
+        "severity": str(finding.get("severity") or "").upper(),
+        "title": text("title")[:300],
+        "location": finding.get("location", ""),
+        "observation": text("observation"),
+        "why_it_matters": text("why_it_matters"),
+        "evidence": text("evidence"),
+        "recommendation": text("recommendation"),
+        "confidence": finding.get("confidence", "medium"),
+        "constraint_category": finding.get("constraint_category", ""),
+    }
+
+
+def _update_outstanding_blockers(
+    ledger: List[Dict[str, Any]], review: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Carry prior P0/P1 findings across revisions for re-review closure.
+
+    * a closure verdict with status ``cleared`` (fixed/refuted) or ``downgraded``
+      (still present but re-rated P2-P4) removes that prior entry;
+    * every current P0/P1 finding is added (deduped by location + title);
+    * a still_present / unverified closure result was re-added as a finding by
+      the reviewer, so its key is already in the ledger and it stays.
+
+    IDs (F1..Fn) are reassigned after each update; the reviewer's closure
+    verdicts echo the ids it was given, and are matched before renumbering.
+    """
+    ledger = list(ledger or [])
+    re_review = review.get("re_review") or {}
+    if isinstance(re_review, dict):
+        cleared = {
+            str(record.get("id") or "")
+            for record in (re_review.get("verdicts") or [])
+            if isinstance(record, dict)
+            and record.get("status") in ("cleared", "downgraded")
+        }
+        if cleared:
+            ledger = [e for e in ledger if str(e.get("id") or "") not in cleared]
+    index = {_blocking_key(e): i for i, e in enumerate(ledger)}
+    for finding in review.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        if str(finding.get("severity") or "").upper() not in ("P0", "P1"):
+            continue
+        key = _blocking_key(finding)
+        if key in index:
+            # Refresh the snapshot (location/observation may have moved after a
+            # revision) but keep the entry slot and id order.
+            slot = index[key]
+            ledger[slot] = _blocking_entry(finding, ledger[slot].get("id") or f"F{slot + 1}")
+            continue
+        index[key] = len(ledger)
+        ledger.append(_blocking_entry(finding, f"F{len(ledger) + 1}"))
+    for idx, entry in enumerate(ledger, start=1):
+        entry["id"] = f"F{idx}"
+    return ledger
 
 
 def _verify_audit(rr: Dict[str, Any]) -> Dict[str, Any]:
@@ -307,10 +406,16 @@ class LoopSubAgent:
                 "diff": gen.get("diff", ""),
             }
 
+        # Outstanding prior P0/P1 findings, carried across revisions so a
+        # revision cannot make a blocker disappear just by not being mentioned
+        # again. The reviewer's closure gate must explicitly clear each one
+        # before an approving verdict is accepted.
+        outstanding_blockers: List[Dict[str, Any]] = []
         for i in range(1, max_iter + 1):
             # 1) review
             rev = await self._review(issue, current_pr, repo_path,
-                                     prompt_style=prompt_style)
+                                     prompt_style=prompt_style,
+                                     prior_findings=outstanding_blockers or None)
             rev_unreliable = bool(rev.get("truncated_repair") or rev.get("parse_error"))
             it = self._mk_iter(i, "review",
                                rev.get("decision", "request_changes"),
@@ -324,6 +429,14 @@ class LoopSubAgent:
             it.audit = _review_audit(rev)
             iterations.append(it)
             accum_usage(token_total, rev.get("token_usage"))
+            outstanding_blockers = _update_outstanding_blockers(
+                outstanding_blockers, rev)
+            if outstanding_blockers:
+                it.audit["outstanding_blockers"] = [
+                    {"id": e.get("id"), "severity": e.get("severity"),
+                     "title": e.get("title")}
+                    for e in outstanding_blockers
+                ]
 
             # Completely unparseable review output carries no actionable feedback;
             # blind revision cannot converge — stop early with an explicit verdict.
@@ -342,6 +455,27 @@ class LoopSubAgent:
                     executed_strategy="review_guided",
                     verification_status="not_run",
                     message="review output unparseable; no actionable feedback — loop stopped",
+                )
+
+            # The score-floor gate and refuted findings can both leave a
+            # rejecting decision with an empty defects list. Sending that to
+            # the reviser is an unguided edit loop: stop and say why. This is
+            # an explicit loop-level signal, not a silent "approve".
+            if (rev.get("decision") in DECISION_REJECTING
+                    and not rev.get("defects")):
+                return LoopResult(
+                    success=False,
+                    final_decision=rev.get("decision", "request_changes"),
+                    final_pr_diff=current_pr.get("diff", ""),
+                    total_iterations=len(iterations),
+                    iterations=iterations,
+                    resolve_rate=0.0,
+                    token_usage_total=token_total,
+                    strategy="review_guided",
+                    executed_strategy="review_guided",
+                    verification_status="not_run",
+                    message=("review requested changes without actionable defects; "
+                             "loop stopped instead of revising blind"),
                 )
 
             # A truncated or unparseable-then-failed review cannot guarantee the
@@ -824,7 +958,8 @@ class LoopSubAgent:
     # ==================================================================
     async def _review(self, issue: str, pr: Dict[str, Any], repo_path: Optional[str],
                        prompt_style: Optional[str] = None,
-                       repo_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       repo_context: Optional[Dict[str, Any]] = None,
+                       prior_findings: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         if not self.review_skill:
             return {"decision": "request_changes", "confidence": 0.5,
                     "defects": [], "token_usage": None}
@@ -838,6 +973,8 @@ class LoopSubAgent:
         )
         if repo_context is not None:
             kwargs["repo_context"] = repo_context
+        if prior_findings:
+            kwargs["prior_findings"] = prior_findings
         out = await self.review_skill.execute(**kwargs)
         # SkillResult 信封解包（修复：此前直接读信封顶层导致 decision
         # 恒为默认值 request_changes、defects 恒空、revise 恒 empty diff）

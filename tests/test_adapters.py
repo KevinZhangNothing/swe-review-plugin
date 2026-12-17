@@ -67,17 +67,21 @@ def test_pi_install_skills_is_symlink_safe(tmp_path):
     (src / "swe-review-y").mkdir()
     (src / "swe-review-y" / "SKILL.md").write_text("y")
 
-    tgt = tmp_path / "home" / ".pi" / "agent" / "skills" / "swe-review"
+    tgt = tmp_path / "home" / ".agents" / "skills"
     tgt.mkdir(parents=True)
     live = tgt / "swe-review-x"
     live.symlink_to(src / "swe-review-x")          # correct, live link
     stale = tgt / "swe-review-y"
     stale.symlink_to(tmp_path / "elsewhere")       # stale link
 
-    a = PiAdapter(skills_dir=str(tmp_path / "home" / ".pi" / "agent" / "skills"),
+    a = PiAdapter(skills_dir=str(tgt),
                   skills_source_dir=src)
     installed = asyncio.run(a.install_skills())
     assert set(installed) == {"swe-review-x", "swe-review-y"}
+    # flat swe-review-* entries straight under the shared root, like install.sh
+    assert Path(installed["swe-review-x"]) == live
+    assert Path(installed["swe-review-y"]) == stale
+    assert not (tgt / "swe-review").exists()
 
     # live link preserved as a link; source dir NOT polluted by copy-through
     assert live.is_symlink()
@@ -85,6 +89,38 @@ def test_pi_install_skills_is_symlink_safe(tmp_path):
     # stale link repointed at the source
     assert stale.is_symlink()
     assert Path(os.readlink(str(stale))) == src / "swe-review-y"
+
+
+def test_pi_default_skills_root_is_shared_agents_dir(monkeypatch):
+    """Pi natively reads ~/.agents/skills, so that is its only default root."""
+    monkeypatch.delenv("PI_SKILLS_DIR", raising=False)
+    from swe_review.tools.pi_adapter import PI_DEFAULT_SKILLS_ROOT
+
+    assert PI_DEFAULT_SKILLS_ROOT == Path("~/.agents/skills").expanduser()
+    assert PiAdapter().skills_dir == PI_DEFAULT_SKILLS_ROOT
+
+
+def test_pi_install_skills_keeps_live_symlink_to_repo_copy(tmp_path):
+    """install.sh links ~/.agents/skills/swe-review-* to the repo .claude/skills;
+    the pip-installed PiAdapter reads the package mirror. A symlink to a valid
+    same-named skill at a different path is live and must not be repointed."""
+    import asyncio
+
+    repo = tmp_path / "repo"
+    (repo / "swe-review-x").mkdir(parents=True)
+    (repo / "swe-review-x" / "SKILL.md").write_text("from repo")
+    pkg = tmp_path / "pkg"
+    (pkg / "swe-review-x").mkdir(parents=True)
+    (pkg / "swe-review-x" / "SKILL.md").write_text("from package")
+    tgt = tmp_path / "home" / ".agents" / "skills"
+    tgt.mkdir(parents=True)
+    live = tgt / "swe-review-x"
+    live.symlink_to(repo / "swe-review-x")
+
+    a = PiAdapter(skills_dir=str(tgt), skills_source_dir=pkg)
+    asyncio.run(a.install_skills())
+    assert live.is_symlink()
+    assert live.resolve() == (repo / "swe-review-x").resolve()
 
 
 def test_adapters_never_pin_a_model(monkeypatch):

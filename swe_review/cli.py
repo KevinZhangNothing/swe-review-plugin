@@ -3,7 +3,7 @@ swe-review CLI - 不依赖外部 LLM 库也能本地跑通
 
 子命令：
   list-tools           列出已安装的 adapter + 健康状态
-  install-skills       把 swe-review SKILL.md 安装到 ~/.pi/agent/skills/swe-review/
+  install-skills       把 swe-review SKILL.md 安装到 ~/.agents/skills/swe-review-*/
   review               对一段 diff 执行 review
   revise               对一段 diff 执行 revise
   loop                 执行 review_guided / best_of_n / hybrid
@@ -111,7 +111,7 @@ async def _cmd_install_skills(args) -> int:
     # itself (packaged `swe_review/.claude_skills/` first, then the repo's
     # `.claude/skills/`). A literal relative default made this command depend on
     # the process CWD: run from anywhere but the repo root, it found nothing.
-    a = PiAdapter(skills_dir=args.pi_skills_dir,
+    a = PiAdapter(skills_dir=args.skills_dir,
                   skills_source_dir=args.source or None)
     installed = await a.install_skills()
     _emit({"installed": installed})
@@ -136,7 +136,8 @@ async def _cmd_review(args) -> None:
     skill = ReviewSkill(tool_adapter=tool, prompt_style=args.prompt_style,
                         shard_large_diffs=args.shard,
                         shard_budget_chars=args.shard_budget,
-                        shard_concurrency=args.shard_concurrency)
+                        shard_concurrency=args.shard_concurrency,
+                        verify_findings=args.verify_findings)
     res = await skill.execute(
         issue=args.issue,
         pr_title=args.pr_title or "",
@@ -179,7 +180,8 @@ async def _cmd_loop(args) -> None:
     review = ReviewSkill(tool_adapter=tool, prompt_style=args.prompt_style,
                          shard_large_diffs=args.shard,
                          shard_budget_chars=args.shard_budget,
-                         shard_concurrency=args.shard_concurrency)
+                         shard_concurrency=args.shard_concurrency,
+                         verify_findings=args.verify_findings)
     revise = ReviseSkill(tool_adapter=tool, prompt_style=args.prompt_style,
                           feedback_level=args.feedback_level,
                           max_regen_attempts=args.max_regen_attempts,
@@ -310,6 +312,15 @@ def _add_sandbox_args(p) -> None:
                         "builds that reuse Pods/DerivedData)")
 
 
+def _add_verify_findings_arg(p) -> None:
+    """Shared flag wording for `review` and `loop` (same semantics both places)."""
+    p.add_argument("--verify-findings", action="store_true",
+                   help="Independently re-check each P0/P1 finding in a fresh "
+                        "context (engineering style only; one extra adapter "
+                        "call per candidate; refuted candidates are removed "
+                        "and audited).")
+
+
 def _add_build_check_args(p) -> None:
     p.add_argument("--no-build-check", action="store_true",
                    help="skip the build/dependency check phase after applying the patch")
@@ -423,12 +434,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list-tools", help="list installed adapters + status")
     sub.add_parser("health", help="live-test each tool with a trivial prompt")
 
-    p_ins = sub.add_parser("install-skills", help="copy swe-review SKILL.md dirs to Pi")
+    p_ins = sub.add_parser("install-skills", help="install swe-review SKILL.md dirs into ~/.agents/skills")
     p_ins.add_argument("--source", default=None,
                        help="source dir with SKILL.md subdirs (default: resolved "
                             "from the package — swe_review/.claude_skills/, then "
                             "the repo's .claude/skills/; never CWD-relative)")
-    p_ins.add_argument("--pi-skills-dir", default="~/.pi/agent/skills", help="destination root")
+    p_ins.add_argument("--skills-dir", "--pi-skills-dir", dest="skills_dir",
+                       default=None,
+                       help="destination root (default: ~/.agents/skills; "
+                            "Pi/OpenCode/Cursor read it natively)")
 
     p_rev = sub.add_parser("review", help="review a candidate PR")
     _add_change_identity_args(p_rev, with_body=True)
@@ -446,6 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Emit the deep nested schema "
                             "(decision:{recommendation,confidence}, "
                             "defects[].location as {path,start_line,end_line}).")
+    _add_verify_findings_arg(p_rev)
     p_rev.set_defaults(handler=_cmd_review)
 
     p_rvs = sub.add_parser("revise", help="revise a candidate PR by review feedback")
@@ -484,6 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_revise_limit_args(p_loop)
     p_loop.add_argument("--prompt-style", default="engineering",
                         choices=["engineering", "concise", "detailed"])
+    _add_verify_findings_arg(p_loop)
     p_loop.add_argument("--feedback-level", default="full_feedback",
                         choices=["full_feedback", "minimal_feedback", "baseline"])
     p_loop.add_argument("--max-regen-attempts",

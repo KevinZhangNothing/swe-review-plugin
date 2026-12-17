@@ -69,9 +69,35 @@ FINDING_TO_DEFECT_SEVERITY = {
 DECISION_APPROVING = ("approve", "approve_with_suggestions")
 DECISION_REJECTING = ("request_changes", "block")
 DECISION_CHOICES = DECISION_APPROVING + DECISION_REJECTING
+#: The prompt's approval band starts at 80. Enforced in code as a floor for both
+#: approving decisions so an APPROVE cannot contradict its own score board.
+APPROVAL_SCORE_FLOOR = 80.0
 RECOMMENDED_ACTIONS_LIMIT = 20
 RECOMMENDED_ACTION_CHARS_LIMIT = 500
 HARD_GATE_REASON_CHARS_LIMIT = 2000
+VERIFICATION_VERDICTS = engineering_prompt.VERIFICATION_VERDICTS
+VERIFICATION_PROOF_FIELDS = engineering_prompt.VERIFICATION_PROOF_FIELDS
+VERIFICATION_EVIDENCE_ROLES = engineering_prompt.VERIFICATION_EVIDENCE_ROLES
+DEFAULT_VERIFY_MAX_FINDINGS = 8
+VERIFICATION_MAX_TOKENS = 4096
+
+
+def _verification_audit(candidate_count: int = 0, checked: int = 0,
+                        skipped: int = 0, counts: Optional[Dict[str, int]] = None,
+                        verdicts: Optional[List[Dict[str, Any]]] = None,
+                        unattempted: int = 0
+                        ) -> Dict[str, Any]:
+    """Single builder for the finding_verification payload shape."""
+    count_map = counts or {}
+    return {
+        "candidate_count": candidate_count,
+        "checked": checked,
+        "skipped": skipped,
+        "unattempted": unattempted,
+        **{verdict: int(count_map.get(verdict, 0))
+           for verdict in VERIFICATION_VERDICTS},
+        "verdicts": list(verdicts or []),
+    }
 
 # Engineering scoring dimensions live in `engineering_prompt`, which renders them
 # into the output contract; re-exported here because callers (and tests) import
@@ -113,11 +139,16 @@ class Finding:
     # Optional SWE-Gate review-constraint category tag (e.g. "scope_generalization");
     # empty string when the finding maps to no constraint category.
     constraint_category: str = ""
+    # Optional independent-verifier verdict (only when verify_findings=True).
+    # "supported" | "unresolved"; refuted candidates are removed from findings and
+    # remain visible in ReviewReport.finding_verification.verdicts.
+    verification: str = ""
+    verification_reason: str = ""
 
     def to_dict(self, deep: bool = False) -> Dict[str, Any]:
         loc = (_normalize_location_deep(self.location) if deep
                else _normalize_location_flat(self.location))
-        return {
+        payload = {
             "severity": self.severity,
             "title": self.title,
             "location": loc,
@@ -128,6 +159,10 @@ class Finding:
             "confidence": self.confidence,
             "constraint_category": self.constraint_category,
         }
+        if self.verification:
+            payload["verification"] = self.verification
+            payload["verification_reason"] = self.verification_reason
+        return payload
 
     def to_defect(self) -> "Defect":
         """Map onto the legacy Defect shape for downstream revise/loop consumers.
@@ -251,6 +286,16 @@ class ReviewReport:
     # LLM call was made). Lets the skill layer tag a report as degraded instead
     # of letting a structurally complete fake look like a real review.
     tool_name: str = ""
+    # Optional independent finding-verification audit (verify_findings=True):
+    # counts plus one verdict entry per checked P0/P1 candidate.
+    finding_verification: Dict[str, Any] = field(default_factory=dict)
+    # Re-review closure audit. Populated only when prior blocking findings were
+    # passed in and the fresh review APPROVED: every prior P0/P1 was then
+    # checked against the current change in a fresh context. `cleared` means
+    # fixed (a cited fix) or refuted (the claim never held); still_present with
+    # re-rated P0/P1 or unverified re-open the finding and withhold the approval;
+    # still_present re-rated P2-P4 is `downgraded` (kept as a finding, no block).
+    re_review: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.timestamp:
@@ -294,7 +339,7 @@ class ReviewReport:
 
         findings_payload = [f.to_dict(deep=deep) for f in self.findings]
 
-        return {
+        payload = {
             "decision": decision,
             "confidence": self.confidence,
             "summary": self.summary,
@@ -317,6 +362,11 @@ class ReviewReport:
             "aggregation_mode": self.aggregation_mode,
             "tool_name": self.tool_name,
         }
+        if self.finding_verification:
+            payload["finding_verification"] = self.finding_verification
+        if self.re_review:
+            payload["re_review"] = self.re_review
+        return payload
 
     def to_json(self, indent: int = 2, deep: bool = False) -> str:
         return json.dumps(self.to_dict(deep=deep), indent=indent, ensure_ascii=False)
@@ -649,6 +699,8 @@ class ReviewerSubAgent:
         shard_large_diffs: bool = True,
         shard_budget_chars: int = DEFAULT_SHARD_BUDGET_CHARS,
         shard_concurrency: int = DEFAULT_SHARD_CONCURRENCY,
+        verify_findings: bool = False,
+        verify_max_findings: int = DEFAULT_VERIFY_MAX_FINDINGS,
     ):
         if prompt_style not in PROMPT_STYLE_CHOICES:
             raise ValueError(
@@ -670,6 +722,11 @@ class ReviewerSubAgent:
         self.shard_large_diffs = bool(shard_large_diffs)
         self.shard_budget_chars = max(1_000, int(shard_budget_chars))
         self.shard_concurrency = max(1, int(shard_concurrency))
+        # Opt-in depth pass: re-check P0/P1 candidates in a fresh context and
+        # drop only those the independent verifier refutes. Default off because
+        # every candidate costs another adapter call.
+        self.verify_findings = bool(verify_findings)
+        self.verify_max_findings = max(0, int(verify_max_findings))
         self.name = "reviewer"
         self.capabilities = [
             "analyze_diff",
@@ -691,6 +748,10 @@ class ReviewerSubAgent:
           - max_exploration_steps: int   # optional, default 8
           - focus_files: List[str]       # optional hint
           - prompt_style: str            # optional override of constructor value
+          - prior_findings: List[dict]   # optional, loop passes outstanding P0/P1
+                                         # blockers from earlier rounds: an
+                                         # approving review must check each one
+                                         # against the current change (closure gate)
 
         Forbidden (raises ValueError):
           - golden_patch, test_info, oracle  (forbidden)
@@ -706,6 +767,11 @@ class ReviewerSubAgent:
         if prompt_style not in PROMPT_STYLE_CHOICES:
             raise ValueError(
                 f"prompt_style must be one of {PROMPT_STYLE_CHOICES!r}, got {prompt_style!r}"
+            )
+        if self.verify_findings and prompt_style != "engineering":
+            raise ValueError(
+                "verify_findings requires prompt_style='engineering' "
+                f"(got {prompt_style!r}); P0/P1 candidates only exist in that style"
             )
 
         issue = context.get("issue", "")
@@ -727,6 +793,21 @@ class ReviewerSubAgent:
         if supplied_context is not None:
             repo_context = dict(supplied_context)
             exploration_steps = int(repo_context.get("steps") or 0)
+            # A shared exploration was produced before any candidate existed
+            # (best_of_n/hybrid), so it has no diff: its files_modified and
+            # glob-matched review rules are empty. Recompute only the rule
+            # snapshot from this candidate's diff — the rest stays shared.
+            rules_fn = getattr(self.explorer, "review_rules_for_diff", None)
+            if repo_path and callable(rules_fn):
+                try:
+                    rules, rules_truncated, rules_skipped = rules_fn(
+                        pr_diff, repo_path=repo_path)
+                except Exception:
+                    rules = None
+                if rules is not None:
+                    repo_context["review_rules"] = rules
+                    repo_context["review_rules_truncated"] = rules_truncated
+                    repo_context["review_rules_skipped"] = rules_skipped
         elif repo_path and self.explorer:
             repo_context, exploration_steps = await self._explore(
                 repo_path=repo_path,
@@ -810,7 +891,291 @@ class ReviewerSubAgent:
         report.exploration_degraded = str(repo_context.get("exploration_degraded") or "")
         report.tool_name = str(getattr(self.tool_adapter, "name", "") or "")
         _cap_confidence_for_evidence(report)
+        if (self.verify_findings
+                and prompt_style == "engineering"
+                and self.tool_adapter
+                and not report.parse_error):
+            await self._verify_candidate_findings(
+                report,
+                issue=issue,
+                pr_title=pr_title,
+                pr_body=pr_body,
+                pr_diff=pr_diff,
+                repo_context=repo_context,
+            )
+        # Re-review closure gate. The fresh review above never saw these prior
+        # findings (no anchoring). Only when it would APPROVE do we pay for an
+        # independent per-finding check against the current change: an old
+        # P0/P1 must be explicitly cleared, not merely not mentioned again.
+        prior_findings = context.get("prior_findings")
+        if isinstance(prior_findings, dict):
+            prior_findings = [prior_findings]
+        if not isinstance(prior_findings, list):
+            prior_findings = []
+        if (prior_findings and prompt_style == "engineering"
+                and self.tool_adapter and not report.parse_error
+                and not report.truncated_repair
+                and report.decision in DECISION_APPROVING):
+            await self._check_prior_blockers(
+                report,
+                prior_findings=prior_findings,
+                issue=issue,
+                pr_title=pr_title,
+                pr_body=pr_body,
+                pr_diff=pr_diff,
+                repo_context=repo_context,
+            )
         return report
+
+    async def _verify_candidate_findings(
+        self,
+        report: ReviewReport,
+        *,
+        issue: str,
+        pr_title: str,
+        pr_body: str,
+        pr_diff: str,
+        repo_context: Dict[str, Any],
+    ) -> None:
+        """Fresh-context challenge for P0/P1 findings (opt-in, in-place).
+
+        One adapter call per candidate, a new conversation for each. Only a
+        ``refuted`` verdict removes the finding; ``unresolved`` keeps it visible
+        but records that the evidence was insufficient. All verdicts survive in
+        ``report.finding_verification``. This is evidence, never an auto-approval.
+        """
+        candidates = [f for f in report.findings if f.severity in ("P0", "P1")]
+        if not candidates:
+            # The flag was on and the pass ran; distinguish that from "flag off"
+            # (which leaves the field absent/empty).
+            report.finding_verification = _verification_audit()
+            return
+        # Spend the verification budget on the most severe candidates first;
+        # sort is stable so same-severity order still follows the report.
+        candidates.sort(key=lambda f: 0 if f.severity == "P0" else 1)
+        selected = candidates[: self.verify_max_findings]
+        skipped = max(0, len(candidates) - len(selected))
+        attempted = 0
+        counts = {v: 0 for v in VERIFICATION_VERDICTS}
+        verdicts: List[Dict[str, Any]] = []
+        refuted_ids = set()
+        usage = report.token_usage or {}
+        unavailable = ""
+
+        for finding in selected:
+            if not unavailable:
+                attempted += 1
+                # Prompt construction is local code, not adapter I/O: a bug here
+                # must surface instead of being mislabeled "verifier unavailable".
+                candidate_dict = finding.to_dict()
+                system_prompt = engineering_prompt.finding_verifier_system_prompt()
+                user_prompt = engineering_prompt.finding_verifier_user_prompt(
+                    finding=candidate_dict,
+                    issue=issue,
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    pr_diff=pr_diff,
+                    repo_context=repo_context,
+                    diff_budget_chars=self.shard_budget_chars,
+                )
+                # Ground against exactly the diff/context bytes the verifier
+                # was shown (post json.dumps/truncation), not the raw inputs.
+                quote_lines = _verification_quote_lines(
+                    engineering_prompt.verifier_material_from_prompt(user_prompt), {}
+                )
+                try:
+                    response, call_usage = await self._call_ai_tool_with_retries(
+                        system_prompt, user_prompt,
+                        max_tokens=VERIFICATION_MAX_TOKENS,
+                    )
+                except HostTurnRequired:
+                    raise
+                except Exception as exc:
+                    # Verification is advisory depth. An adapter failure must not
+                    # turn a usable review into a crash, nor pretend the finding
+                    # was confirmed: record all remaining candidates unresolved.
+                    unavailable = f"verifier unavailable: {_safe_exc_summary(exc)}"
+                    proof = _unresolved_verification(unavailable)
+                else:
+                    usage = _merge_token_usage(usage, call_usage)
+                    proof = _parse_finding_verification(response)
+                    if proof["verdict"] in ("supported", "refuted") and any(
+                            not _verification_quote_is_grounded(item["quote"], quote_lines)
+                            for item in proof["evidence"]):
+                        proof = _unresolved_verification(
+                            "verifier evidence quote was not found in the supplied "
+                            "diff/context"
+                        )
+            else:
+                proof = _unresolved_verification(unavailable)
+
+            verdict = proof["verdict"]
+            reason = proof["reason"]
+            counts[verdict] += 1
+            verdict_record = {
+                "severity": finding.severity,
+                "title": finding.title,
+                "location": _normalize_location_flat(finding.location),
+            }
+            verdict_record.update(proof)
+            verdicts.append(verdict_record)
+            if verdict == "refuted":
+                refuted_ids.add(id(finding))
+            else:
+                finding.verification = "supported" if verdict == "supported" else "unresolved"
+                finding.verification_reason = reason
+
+        if refuted_ids:
+            report.findings = [f for f in report.findings if id(f) not in refuted_ids]
+            report.defects = [f.to_defect() for f in report.findings]
+        report.token_usage = usage
+        report.finding_verification = _verification_audit(
+            len(candidates), attempted, skipped, counts, verdicts,
+            unattempted=len(selected) - attempted,
+        )
+
+    async def _check_prior_blockers(
+        self,
+        report: ReviewReport,
+        *,
+        prior_findings: List[Dict[str, Any]],
+        issue: str,
+        pr_title: str,
+        pr_body: str,
+        pr_diff: str,
+        repo_context: Dict[str, Any],
+    ) -> None:
+        """Re-review closure gate for outstanding prior P0/P1 findings.
+
+        Runs only when the fresh review would APPROVE. Each prior blocker gets
+        its own fresh-context closure call against the CURRENT change:
+        ``fixed`` / ``refuted`` clear it; ``still_present`` re-rates severity
+        for the current change (P0/P1 re-open and withhold approval, P2-P4 is
+        ``downgraded`` and stops blocking); ``unverified`` re-opens it and
+        withholds approval. Absence from the new report is never a fix.
+        """
+        prior = [
+            f for f in (prior_findings or [])
+            if isinstance(f, dict)
+            and str(f.get("severity") or "").upper() in ("P0", "P1")
+        ]
+        if not prior:
+            return
+        counts = {"cleared": 0, "still_present": 0, "downgraded": 0,
+                  "unverified": 0, "refuted": 0}
+        verdicts: List[Dict[str, Any]] = []
+        reopened: List[Finding] = []
+        attempted = 0
+        usage = report.token_usage or {}
+        unavailable = ""
+
+        for idx, prior_finding in enumerate(prior):
+            fid = str(prior_finding.get("id") or f"F{idx + 1}")
+            proof: Dict[str, Any]
+            if not unavailable:
+                attempted += 1
+                system_prompt = engineering_prompt.prior_closure_system_prompt()
+                user_prompt = engineering_prompt.prior_closure_user_prompt(
+                    finding=prior_finding,
+                    issue=issue,
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    pr_diff=pr_diff,
+                    repo_context=repo_context,
+                    diff_budget_chars=self.shard_budget_chars,
+                )
+                # Ground against exactly the bytes this verifier saw.
+                quote_lines = _verification_quote_lines(
+                    engineering_prompt.verifier_material_from_prompt(user_prompt),
+                    {},
+                )
+                try:
+                    response, call_usage = await self._call_ai_tool_with_retries(
+                        system_prompt, user_prompt,
+                        max_tokens=VERIFICATION_MAX_TOKENS,
+                    )
+                except HostTurnRequired:
+                    raise
+                except Exception as exc:
+                    unavailable = f"closure verifier unavailable: {_safe_exc_summary(exc)}"
+                    proof = _unresolved_prior_closure(unavailable)
+                else:
+                    usage = _merge_token_usage(usage, call_usage)
+                    proof = _parse_prior_closure_verification(response)
+                    if proof["verdict"] in ("still_present", "fixed", "refuted") and any(
+                            not _verification_quote_is_grounded(item["quote"], quote_lines)
+                            for item in proof["evidence"]):
+                        proof = _unresolved_prior_closure(
+                            "closure verifier evidence quote was not found in the "
+                            "supplied current diff/context"
+                        )
+            else:
+                proof = _unresolved_prior_closure(unavailable)
+
+            verdict = proof["verdict"]
+            prior_severity = str(prior_finding.get("severity") or "").upper()
+            if prior_severity not in ("P0", "P1"):
+                prior_severity = "P1"
+            current_severity = str(proof.get("severity") or "").upper()
+            if verdict == "still_present":
+                if current_severity not in FINDING_SEVERITIES:
+                    # Missing/invalid re-rating: keep the old blocking severity.
+                    current_severity = prior_severity
+                status = ("still_present" if current_severity in ("P0", "P1")
+                          else "downgraded")
+            else:
+                current_severity = prior_severity
+                status = engineering_prompt.PRIOR_CLOSURE_STATUS[verdict]
+            counts[status] += 1
+            if verdict == "refuted":
+                counts["refuted"] += 1
+            verdicts.append({
+                "id": fid,
+                "severity": current_severity,
+                "prior_severity": prior_severity,
+                "title": str(prior_finding.get("title") or ""),
+                "location": _normalize_location_flat(prior_finding.get("location")),
+                "verdict": verdict,
+                "status": status,
+                "reason": proof["reason"],
+                "evidence": proof["evidence"],
+            })
+            if status != "cleared":
+                reopened.append(_finding_from_prior(prior_finding, proof, current_severity))
+
+        before = report.decision
+        existing = {_finding_identity(f) for f in report.findings}
+        for finding in reopened:
+            if _finding_identity(finding) not in existing:
+                report.findings.append(finding)
+                existing.add(_finding_identity(finding))
+        if reopened:
+            report.defects = [f.to_defect() for f in report.findings]
+            report.decision, gate_note = _apply_decision_invariant(
+                report.decision, report.findings, report.hard_gate or {},
+                report.total_score,
+            )
+            if gate_note:
+                report.summary["decision_gate"] = gate_note
+            if before in DECISION_APPROVING and report.decision not in DECISION_APPROVING:
+                report.summary["re_review_gate"] = (
+                    f"approval withheld: {counts['still_present']} prior blocking "
+                    f"finding(s) still present, {counts['unverified']} unverified"
+                )
+        report.token_usage = usage
+        report.re_review = {
+            "prior_blocking_count": len(prior),
+            "checked": attempted,
+            "skipped": len(prior) - attempted,
+            "cleared": counts["cleared"],
+            "refuted": counts["refuted"],
+            "still_present": counts["still_present"],
+            "downgraded": counts["downgraded"],
+            "unverified": counts["unverified"],
+            "verdicts": verdicts,
+            "decision_before": before,
+            "decision_after": report.decision,
+        }
 
     async def _review_once(
         self,
@@ -1005,8 +1370,8 @@ class ReviewerSubAgent:
         base.hard_gate = _merge_hard_gates(
             [report.hard_gate for report in reports] + [base.hard_gate]
         )
-        base.decision = _enforce_decision_invariant(
-            base.decision, merged_findings, base.hard_gate
+        base.decision, gate_note = _apply_decision_invariant(
+            base.decision, merged_findings, base.hard_gate, base.total_score
         )
         if failed and base.decision in DECISION_APPROVING:
             base.decision = "request_changes"
@@ -1028,6 +1393,8 @@ class ReviewerSubAgent:
         # `raw_response` is not part of `to_dict()`, so writing it there made the
         # shard plan invisible in every serialized report.
         base.summary = dict(base.summary or {})
+        if gate_note:
+            base.summary["decision_gate"] = gate_note
         if actions_truncated:
             base.summary["recommended_actions_truncated"] = True
         base.summary["sharded_review"] = (
@@ -1634,6 +2001,274 @@ def _normalize_decision(rec: Any) -> str:
     return mapping.get(key, "request_changes")
 
 
+def _unresolved_verification(reason: str) -> Dict[str, Any]:
+    """One normalized unresolved proof record (used by every failure path)."""
+    return {
+        "verdict": "unresolved", "reason": str(reason)[:500],
+        "call_chain": "", "counterexample_check": "", "impact": "",
+        "evidence": [],
+    }
+
+
+_JSON_STRING_LITERAL_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def _verification_quote_lines(
+    pr_diff: str, repo_context: Dict[str, Any],
+) -> set:
+    """Normalized lines actually supplied to the verifier (diff + repo context).
+
+    Candidate text is deliberately excluded: otherwise a quote copied from the
+    candidate's own prose could validate itself. Diff prefix markers are also
+    indexed without the marker, because a quoted code line naturally omits it.
+    """
+    chunks: List[str] = [pr_diff]
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            chunks.append(value)
+        elif isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect(child)
+        elif value is not None:
+            chunks.append(str(value))
+
+    collect(repo_context or {})
+    lines = set()
+
+    def add_lines(text: str) -> None:
+        for raw in text.splitlines():
+            normalized = re.sub(r"\s+", " ", raw).strip()
+            if not normalized:
+                continue
+            lines.add(normalized)
+            if normalized[0] in "+-":
+                stripped = normalized[1:].strip()
+                if stripped:
+                    lines.add(stripped)
+
+    for chunk in chunks:
+        add_lines(str(chunk))
+    # The repository context is rendered as JSON, so its content newlines appear
+    # as literal \\n escapes on one giant prompt line. Decode the JSON string
+    # literals of that section (and only that section) so a quote copied from a
+    # file content line can still be grounded as an actual supplied line. Without
+    # this, context-only evidence could never ground a supported/fixed verdict.
+    marker = "## Repository context (collected by explorer)\n"
+    end_marker = "\n## Your decision\n"
+    for chunk in chunks:
+        text = str(chunk)
+        start = text.find(marker)
+        if start < 0:
+            continue
+        start += len(marker)
+        end = text.find(end_marker, start)
+        section = text[start:end if end >= 0 else len(text)]
+        for match in _JSON_STRING_LITERAL_RE.finditer(section):
+            try:
+                decoded = json.loads(match.group(0))
+            except (ValueError, TypeError):
+                continue
+            if isinstance(decoded, str) and decoded.strip():
+                add_lines(decoded)
+    return lines
+
+
+def _verification_quote_is_grounded(quote: str, lines: set) -> bool:
+    """A proof quote must be one complete normalized line from supplied material."""
+    if "\n" in quote or "\r" in quote:
+        return False
+    normalized = re.sub(r"\s+", " ", quote).strip()
+    return bool(normalized) and normalized in lines
+
+
+def _parse_finding_verification(response: Any) -> Dict[str, Any]:
+    """Parse one structured independent-verifier verdict; fail closed.
+
+    A bare ``verdict + reason`` is not enough for supported/refuted anymore:
+    supported needs a concrete trigger and effect evidence role plus
+    call_chain/counterexample_check/impact; refuted needs a counterexample
+    evidence role. Missing/malformed proof fields become unresolved.
+
+    Returns a normalized dict carrying: verdict, reason, call_chain,
+    counterexample_check, impact, evidence[{role, quote}].
+    """
+    reason_limit = 500
+    text_limit = 2000
+
+    def bad_reason(raw: str) -> Dict[str, Any]:
+        return _unresolved_verification(raw)
+
+    if not isinstance(response, str):
+        return bad_reason("verifier did not return text")
+    data, _repaired = _best_effort_json(strip_fences(response))
+    if not isinstance(data, dict):
+        return bad_reason("verifier did not return a JSON verdict")
+    verdict = str(data.get("verdict") or data.get("status") or "").strip().lower()
+    reason = str(data.get("reason") or data.get("explanation") or "").strip()
+    if verdict not in VERIFICATION_VERDICTS:
+        detail = f"unknown verdict: {verdict!r}" if verdict else "missing verdict"
+        return bad_reason(detail + ("; " + reason if reason else ""))
+    if verdict in ("supported", "refuted") and not reason:
+        return bad_reason("verifier returned a verdict without a reason")
+    if verdict == "unresolved":
+        return bad_reason(reason) if reason else _unresolved_verification("unresolved")
+
+    # All proof text is optional for unresolved only. For supported/refuted we
+    # require the structural pieces the prompt asks for below.
+    fields: Dict[str, str] = {}
+    for key in VERIFICATION_PROOF_FIELDS:
+        value = data.get(key) or ""
+        if not isinstance(value, str):
+            return bad_reason(f"verifier field {key} is not text")
+        fields[key] = value.strip()[:text_limit]
+
+    raw_evidence = data.get("evidence")
+    if not isinstance(raw_evidence, list):
+        return bad_reason("verifier evidence must be a list")
+    if len(raw_evidence) > 12:
+        return bad_reason("verifier evidence exceeds 12 entries")
+    evidence: List[Dict[str, str]] = []
+    for item in raw_evidence:
+        if not isinstance(item, dict):
+            return bad_reason("verifier evidence entry is not an object")
+        role = str(item.get("role") or "").strip().lower()
+        quote = item.get("quote", item.get("text", ""))
+        if role not in VERIFICATION_EVIDENCE_ROLES:
+            return bad_reason(f"verifier evidence has invalid role: {role!r}")
+        if not isinstance(quote, str) or not quote.strip():
+            return bad_reason("verifier evidence needs a non-empty quote")
+        evidence.append({"role": role, "quote": quote.strip()[:text_limit]})
+
+    roles = {item["role"] for item in evidence}
+    if verdict == "supported":
+        if not {"trigger", "effect"} <= roles:
+            return bad_reason("supported verdict needs trigger and effect evidence")
+        if not (fields["call_chain"] and fields["counterexample_check"]
+                and fields["impact"]):
+            return bad_reason("supported verdict needs call_chain, "
+                              "counterexample_check and impact")
+    elif verdict == "refuted":
+        if "counterexample" not in roles:
+            return bad_reason("refuted verdict needs counterexample evidence")
+        if not fields["counterexample_check"]:
+            return bad_reason("refuted verdict needs a counterexample_check")
+
+    return {
+        "verdict": verdict,
+        "reason": reason[:reason_limit],
+        **fields,
+        "evidence": evidence,
+    }
+
+
+def _unresolved_prior_closure(reason: str) -> Dict[str, Any]:
+    """One normalized closure record for every failure path."""
+    return {"verdict": "unverified", "reason": str(reason)[:500],
+            "severity": "", "evidence": []}
+
+
+def _parse_prior_closure_verification(response: Any) -> Dict[str, Any]:
+    """Parse one re-review closure verdict; fail closed to ``unverified``.
+
+    Normalized shape: verdict (still_present|fixed|refuted|unverified),
+    reason, severity (still_present only, re-rated for the CURRENT change),
+    evidence[{quote}]. A non-unverified verdict must carry a reason and at
+    least one quoted line; quote grounding is checked by the caller. Unknown
+    or malformed answers leave the prior blocker un-cleared. A missing or
+    invalid severity for still_present is returned empty; the caller then falls
+    back to the prior (blocking) severity — fail closed, never silently clear.
+    """
+    if not isinstance(response, str):
+        return _unresolved_prior_closure("closure verifier did not return text")
+    data, _repaired = _best_effort_json(strip_fences(response))
+    if not isinstance(data, dict):
+        return _unresolved_prior_closure("closure verifier did not return a JSON verdict")
+    verdict = str(data.get("verdict") or data.get("status") or "").strip().lower()
+    reason = str(data.get("reason") or data.get("explanation") or "").strip()
+    if verdict not in engineering_prompt.PRIOR_CLOSURE_VERDICTS:
+        detail = f"unknown verdict: {verdict!r}" if verdict else "missing verdict"
+        return _unresolved_prior_closure(detail + ("; " + reason if reason else ""))
+    if verdict == "unverified":
+        return _unresolved_prior_closure(reason or "unverified")
+    if not reason:
+        return _unresolved_prior_closure("closure verdict without a reason")
+    raw_evidence = data.get("evidence")
+    if not isinstance(raw_evidence, list):
+        return _unresolved_prior_closure("closure evidence must be a list")
+    if len(raw_evidence) > 8:
+        return _unresolved_prior_closure("closure evidence exceeds 8 entries")
+    evidence: List[Dict[str, str]] = []
+    for item in raw_evidence:
+        if isinstance(item, str):
+            quote = item
+        elif isinstance(item, dict):
+            quote = item.get("quote", item.get("text", ""))
+        else:
+            return _unresolved_prior_closure("closure evidence entry is not an object")
+        if not isinstance(quote, str) or not quote.strip():
+            return _unresolved_prior_closure("closure evidence needs a non-empty quote")
+        evidence.append({"quote": quote.strip()[:2000]})
+    if not evidence:
+        return _unresolved_prior_closure(
+            "closure verdict needs at least one quoted line from the current material")
+    severity = ""
+    if verdict == "still_present":
+        candidate_severity = str(data.get("severity") or "").strip().upper()
+        if candidate_severity in FINDING_SEVERITIES:
+            severity = candidate_severity
+    return {"verdict": verdict, "reason": reason[:500],
+            "severity": severity, "evidence": evidence}
+
+
+def _finding_identity(f: Finding) -> Tuple[str, Optional[int], Optional[int], str, str]:
+    path, start, end = _finding_location_parts(f.location)
+    return (path, start, end, f.severity,
+            re.sub(r"\s+", " ", (f.title or "").strip().lower())[:70])
+
+
+def _finding_from_prior(
+    prior: Dict[str, Any], proof: Dict[str, Any],
+    severity: Optional[str] = None,
+) -> Finding:
+    """Rebuild a prior finding as a current Finding (re-opened).
+
+    The prior description is carried unchanged — it is what the reviser already
+    understands. The closure verdict rides on the finding: still_present maps to
+    verification=supported (with the closure verdict's re-rated current
+    severity), unverified stays explicitly unresolved.
+    """
+    severity = str(severity or proof.get("severity") or "").upper()
+    if severity not in FINDING_SEVERITIES:
+        severity = str(prior.get("severity") or "").upper()
+    if severity not in FINDING_SEVERITIES:
+        severity = "P1"
+    verdict = proof.get("verdict")
+    reason = str(proof.get("reason") or "")[:500]
+    return Finding(
+        severity=severity,
+        title=str(prior.get("title") or prior.get("description") or "prior finding"),
+        location=prior.get("location", ""),
+        observation=str(prior.get("observation") or prior.get("description") or ""),
+        why_it_matters=str(prior.get("why_it_matters") or ""),
+        evidence=str(prior.get("evidence") or ""),
+        recommendation=str(prior.get("recommendation") or prior.get("suggestion") or ""),
+        confidence=pick_enum(
+            str(prior.get("confidence", "medium") or "medium").lower(),
+            ("high", "medium", "low"), "medium",
+        ),
+        constraint_category=pick_enum(
+            str(prior.get("constraint_category", "") or "").strip(),
+            engineering_prompt.CONSTRAINT_CATEGORIES, "",
+        ),
+        verification="supported" if verdict == "still_present" else "unresolved",
+        verification_reason=f"re-review: {reason}",
+    )
+
+
 def _is_empty_review_payload(data: Dict[str, Any]) -> bool:
     """True when the parsed JSON carries no review content at all (e.g. the
     model answered `{}` or only noise fields).
@@ -1685,16 +2320,46 @@ def _merge_hard_gates(hard_gates: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _enforce_decision_invariant(
-    decision: str, findings: List[Finding], hard_gate: Dict[str, Any]
-) -> str:
-    """Apply the engineering P0/P1/Hard Gate rules to any report shape."""
+def _partial_score_total(scores: Dict[str, Any]) -> Optional[float]:
+    """Sum numeric dimensions when the scoreboard is incomplete (gate only).
+
+    ``total_score`` stays ``None`` for an incomplete scoreboard (the parser's
+    contract); the gate still uses the numeric subset so an approving answer
+    cannot slip past the 80 floor by omitting one dimension.
+    """
+    values: List[float] = []
+    for entry in (scores or {}).values():
+        value = entry.get("score") if isinstance(entry, dict) else entry
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(float(value))
+    return float(sum(values)) if values else None
+
+
+def _apply_decision_invariant(
+    decision: str, findings: List[Finding], hard_gate: Dict[str, Any],
+    total_score: Optional[float] = None,
+) -> Tuple[str, str]:
+    """Return ``(enforced_decision, gate_note)`` for the engineering invariants.
+
+    ``gate_note`` is non-empty only when the score floor caused the downgrade;
+    callers put it in ``summary['decision_gate']``. Keeping the predicate and
+    the note in one function means a threshold change cannot leave the two
+    parse/merge call sites disagreeing.
+    """
     severities = {finding.severity for finding in findings}
     if hard_gate.get("triggered") or "P0" in severities:
-        return "block"
+        return "block", ""
     if "P1" in severities and decision in DECISION_APPROVING:
-        return "request_changes"
-    return decision
+        return "request_changes", ""
+    # The prompt's scoring bands start at 80 for both approving decisions.
+    # Without this check an APPROVE could contradict its own score board.
+    if (decision in DECISION_APPROVING and total_score is not None
+            and total_score < APPROVAL_SCORE_FLOOR):
+        return "request_changes", (
+            f"{decision.upper()} contradicts total_score {total_score:g} "
+            f"(< {APPROVAL_SCORE_FLOOR:g}); downgraded to request_changes"
+        )
+    return decision, ""
 
 
 def _parse_engineering_payload(data: Dict[str, Any], token_usage) -> ReviewReport:
@@ -1770,7 +2435,10 @@ def _parse_engineering_payload(data: Dict[str, Any], token_usage) -> ReviewRepor
     hard_gate.setdefault("reason", "")
 
     # Enforce the same invariant after a normal parse and after shard merge.
-    decision = _enforce_decision_invariant(decision, findings, hard_gate)
+    decision, gate_note = _apply_decision_invariant(
+        decision, findings, hard_gate,
+        total_score if total_score is not None else _partial_score_total(scores),
+    )
 
     defects = [f.to_defect() for f in findings]
 
@@ -1825,6 +2493,13 @@ def _parse_engineering_payload(data: Dict[str, Any], token_usage) -> ReviewRepor
     # each construction site duplicated the call verbatim.
     complexity_delta = _normalize_complexity_delta(data.get("complexity_delta"))
 
+    summary_payload = data.get("summary", {}) or {}
+    if not isinstance(summary_payload, dict):
+        summary_payload = {}
+    if gate_note:
+        summary_payload = dict(summary_payload)
+        summary_payload["decision_gate"] = gate_note
+
     # Shared shape, then the branch-specific deltas spelled out. Two full
     # `ReviewReport(...)` calls repeated ten identical kwargs, which meant a new
     # field had to be added twice and could silently land in only one branch.
@@ -1834,7 +2509,7 @@ def _parse_engineering_payload(data: Dict[str, Any], token_usage) -> ReviewRepor
     report_kwargs = dict(
         decision=decision,
         confidence=confidence,
-        summary=data.get("summary", {}) or {},
+        summary=summary_payload,
         defects=defects,
         findings=findings,
         scores=scores,

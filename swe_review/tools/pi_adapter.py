@@ -6,8 +6,8 @@ PiAdapter - 通过 pi CLI 走 `pi --mode text -p` headless（subprocess 即可�
 
 参考:
 - /opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/docs/skills.md
-- ~/.pi/agent/skills/<name>/SKILL.md 是 Pi 标准发现路径
-- 我们的 swe-review-* SKILL.md 通过 install.sh 已复制到该路径下
+- Pi 原生支持 ~/.agents/skills/<name>/SKILL.md（共享 Agent Skills 根）
+- 支持 ~/.agents/skills 的工具只走该目录；Pi 不再单独写 ~/.pi/agent/skills
 
 Pi 比 Claude Code 友好：subprocess.run 直接可调，不需要 pty。
 """
@@ -30,7 +30,7 @@ from ._pty_runner import (
 )
 
 
-PI_DEFAULT_SKILLS_ROOT = Path("~/.pi/agent/skills").expanduser()
+PI_DEFAULT_SKILLS_ROOT = Path("~/.agents/skills").expanduser()
 
 
 def _find_cli() -> str:
@@ -57,8 +57,8 @@ class PiAdapter(BaseAdapter):
         self.cli_path = cli_path or _find_cli()
         # 设计原则：swe 循环不指定具体模型 —— 模型由宿主 CLI/环境决定，
         # adapter 永远不传 --model，也不读 *_MODEL 环境变量。
-        # skills_dir 优先级：显式参数 > PI_SKILLS_DIR 环境变量 > Pi 默认路径
-        # （install.sh 的 .env.local 模板一直写着 PI_SKILLS_DIR，此前无人读取）。
+        # skills_dir 优先级：显式参数 > PI_SKILLS_DIR 环境变量 > ~/.agents/skills。
+        # Pi 原生读取 ~/.agents/skills；按约定不再写 Pi 专用目录。
         env_skills_dir = os.environ.get("PI_SKILLS_DIR")
         if skills_dir:
             self.skills_dir = Path(skills_dir).expanduser()
@@ -78,7 +78,8 @@ class PiAdapter(BaseAdapter):
             self.skills_source_dir = candidate if candidate.exists() else (pkg_root.parent / ".claude" / "skills")
 
     async def install_skills(self) -> Dict[str, str]:
-        target = self.skills_dir / "swe-review"
+        # 扁平写入 <skills_root>/swe-review-*：与 install.sh 的 ~/.agents/skills 布局一致。
+        target = self.skills_dir
         target.mkdir(parents=True, exist_ok=True)
         installed: Dict[str, str] = {}
 
@@ -94,12 +95,18 @@ class PiAdapter(BaseAdapter):
             if dest.is_symlink():
                 # Symlink layout (repo as source of truth): NEVER copy into a
                 # live link — that writes through it into the repo and nests.
-                # Only repoint stale links.
+                # Only repoint stale links. A link to a valid same-named skill
+                # is live even if it was made by install.sh (which links the
+                # repo copy, not this package mirror).
                 try:
-                    stale = Path(os.readlink(str(dest))).resolve() != skill_path.resolve()
+                    resolved = dest.resolve()
+                    live = (
+                        resolved.name == skill_path.name
+                        and (resolved / "SKILL.md").is_file()
+                    )
                 except OSError:
-                    stale = True
-                if stale:
+                    live = False
+                if not live:
                     dest.unlink()
                     dest.symlink_to(skill_path)
                 installed[skill_path.name] = str(dest)
@@ -180,7 +187,7 @@ class PiAdapter(BaseAdapter):
             "command_template": f"{self.cli_path} --mode text -p <prompt>",
             "hint": (
                 "Pi reads API keys from `~/.pi/agent/auth.json`. The installed "
-                "swe-review skills are auto-copied to "
-                "`~/.pi/agent/skills/swe-review/` and discovered on `pi` startup."
+                f"swe-review skills are auto-copied to `{self.skills_dir}/` "
+                "and discovered on `pi` startup."
             ),
         }

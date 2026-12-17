@@ -77,7 +77,7 @@ CURSOR_AGENT_BIN=agent
 OPENCODE_BIN=$HOME/.opencode/bin/opencode
 PI_BIN=pi
 
-PI_SKILLS_DIR=$HOME/.pi/agent/skills
+PI_SKILLS_DIR=$HOME/.agents/skills
 # --tool host 用：写进 host request 的 agent 标签
 SWE_REVIEW_AGENT=current-agent
 # --tool 不读这个文件：每个命令都要显式指定（默认 shell = 无 LLM 占位）。
@@ -86,29 +86,35 @@ EOF
         ok ".env.local 已创建"
     fi
 
-    log "软链 SKILL.md → ~/.agents/skills/ + ~/.claude/skills/   (repo 为唯一 source of truth)"
+    # 支持 ~/.agents/skills 的工具（Pi / OpenCode / Cursor）只走共享目录；
+    # Claude Code 不支持该目录，才保留自己的 ~/.claude/skills/。
     SKILLS_SRC="$ROOT/.claude/skills"
-    mkdir -p "$HOME/.agents/skills" "$HOME/.claude/skills"
+    log "软链 SKILL.md → ~/.agents/skills/   (Pi / OpenCode / Cursor 通用发现，repo 为唯一 source of truth)"
+    mkdir -p "$HOME/.agents/skills"
     if [ -d "$SKILLS_SRC" ]; then
         for skill_dir in "$SKILLS_SRC"/swe-review-*; do
             [ -d "$skill_dir" ] || continue
             name="$(basename "$skill_dir")"
             safe_symlink "$skill_dir" "$HOME/.agents/skills/$name"
-            safe_symlink "$skill_dir" "$HOME/.claude/skills/$name"
         done
-        ok "已软链到 ~/.agents/skills/ 与 ~/.claude/skills/（编辑 repo 即时生效）"
+        ok "已软链到 ~/.agents/skills/（编辑 repo 即时生效）"
     fi
 
-    log "软链 SKILL.md → ~/.pi/agent/skills/swe-review/   (Pi 自动发现)"
-    PI_DIR="$HOME/.pi/agent/skills/swe-review"
-    mkdir -p "$PI_DIR"
+    log "软链 SKILL.md → ~/.claude/skills/   (仅 Claude Code 使用)"
+    mkdir -p "$HOME/.claude/skills"
     if [ -d "$SKILLS_SRC" ]; then
         for skill_dir in "$SKILLS_SRC"/swe-review-*; do
             [ -d "$skill_dir" ] || continue
             name="$(basename "$skill_dir")"
-            safe_symlink "$skill_dir" "$PI_DIR/$name"
+            safe_symlink "$skill_dir" "$HOME/.claude/skills/$name"
         done
-        ok "已软链到 $PI_DIR/"
+        ok "已软链到 ~/.claude/skills/（Claude Code 专用）"
+    fi
+
+    # 迁移：旧版给 Pi 单独装的目录会让同一技能被 Pi 发现两次（Pi 现在原生读 ~/.agents/skills）。
+    if [ -e "$HOME/.pi/agent/skills/swe-review" ] || [ -L "$HOME/.pi/agent/skills/swe-review" ]; then
+        rm -rf "$HOME/.pi/agent/skills/swe-review" 2>/dev/null || true
+        ok "已清理旧版 Pi 专用安装 ~/.pi/agent/skills/swe-review/"
     fi
 
     log "检测 AI 工具 CLI"
@@ -132,9 +138,8 @@ ${GREEN}✔ 安装完成${NC}
   swe-review loop    --issue "Bug" --repo-path . --strategy hybrid --tool pi [--feedback-level full_feedback] [--deep] 
 
 Skill 已软链到（repo .claude/skills/ 为唯一 source of truth）：
-  - ~/.agents/skills/swe-review-*/          (通用发现路径)
-  - ~/.claude/skills/swe-review-*/          (Claude Code / OpenCode)
-  - ~/.pi/agent/skills/swe-review/swe-review-*/  (Pi)
+  - ~/.agents/skills/swe-review-*/          (Pi / OpenCode / Cursor / DSH 通用发现路径)
+  - ~/.claude/skills/swe-review-*/          (仅 Claude Code：它不支持 ~/.agents/skills)
 
 卸载：
   ./install.sh uninstall
@@ -161,10 +166,10 @@ cmd_uninstall() {
         ok "已清理 ~/.claude/skills/swe-review-*"
     fi
 
-    log "从 ~/.pi/agent/skills/swe-review/ 移除"
-    if [ -d "$HOME/.pi/agent/skills/swe-review" ]; then
+    log "清理旧版 Pi 专用安装 ~/.pi/agent/skills/swe-review/"
+    if [ -e "$HOME/.pi/agent/skills/swe-review" ] || [ -L "$HOME/.pi/agent/skills/swe-review" ]; then
         rm -rf "$HOME/.pi/agent/skills/swe-review" 2>/dev/null || true
-        ok "已清理 ~/.pi/agent/skills/swe-review/"
+        ok "已清理旧版 ~/.pi/agent/skills/swe-review/"
     fi
 
     log "删除 .env.local（如不再需要）"

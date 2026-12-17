@@ -171,6 +171,8 @@ def test_install_skills_default_source_resolves_from_the_package():
     args = build_parser().parse_args(["install-skills"])
     # No literal default: PiAdapter owns resolution (packaged dir, then repo).
     assert args.source is None
+    # Same for the destination: PiAdapter resolves ~/.agents/skills (or env).
+    assert args.skills_dir is None
 
     adapter = PiAdapter(skills_dir="/tmp/unused", skills_source_dir=None)
     source = Path(adapter.skills_source_dir)
@@ -200,6 +202,32 @@ def test_install_skills_fails_loudly_on_empty_source(tmp_path, capsys):
     assert code != 0
     captured = capsys.readouterr()
     assert "nothing installed" in (captured.err + captured.out)
+
+
+def test_install_skills_writes_flat_entries_to_skills_dir(tmp_path, capsys):
+    """install-skills targets the shared ~/.agents/skills layout: swe-review-*
+    directly under the root, never a Pi-only ~/.pi/agent/skills/swe-review/."""
+    import json
+
+    from swe_review.cli import main
+
+    src = tmp_path / "src"
+    (src / "swe-review-demo").mkdir(parents=True)
+    (src / "swe-review-demo" / "SKILL.md").write_text("demo")
+    dest = tmp_path / "skills"
+
+    code = main(["install-skills", "--source", str(src),
+                 "--skills-dir", str(dest)])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["installed"]["swe-review-demo"] == str(dest / "swe-review-demo")
+    assert (dest / "swe-review-demo" / "SKILL.md").read_text() == "demo"
+    assert not (dest / "swe-review").exists()
+
+
+def test_install_skills_pi_skills_dir_flag_is_a_backwards_compatible_alias():
+    args = build_parser().parse_args(["install-skills", "--pi-skills-dir", "/tmp/x"])
+    assert args.skills_dir == "/tmp/x"
 
 
 # ---------------------------------------------------------------------------

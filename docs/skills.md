@@ -20,10 +20,9 @@
 
 ## 安装
 
-`./install.sh` 为仓库 `.claude/skills/`（唯一源）创建符号链接到三处发现路径（幂等，可重复执行）：
-- `~/.agents/skills/swe-review-*`
-- `~/.claude/skills/swe-review-*`（Claude Code + OpenCode 自动加载）
-- `~/.pi/agent/skills/swe-review/swe-review-*`（Pi 自动加载）
+`./install.sh` 为仓库 `.claude/skills/`（唯一源）创建符号链接（幂等，可重复执行）：
+- `~/.agents/skills/swe-review-*`（Pi / OpenCode / Cursor 原生发现的共享目录）
+- `~/.claude/skills/swe-review-*`（仅 Claude Code：它不支持 `~/.agents/skills/`）
 
 ## 调用
 
@@ -34,12 +33,16 @@ swe-review review --issue "..." --pr-diff p.diff --tool host --host-dir .swe-hos
 # 原样重跑同一命令，已答 prompt 从缓存重放
 ```
 
-### Claude Code / OpenCode（共享 ~/.claude/skills）
+### Claude Code（`~/.claude/skills`）
 ```
-/skill swe-review-review   <prompt>
+/swe-review-review   <prompt>
 ```
 
-### Pi
+### Cursor / OpenCode（`~/.agents/skills`）
+
+Cursor：在 Agent 聊天输入 `/` 搜索技能名，或由 Agent 自动调用。OpenCode：由 Agent 自动发现并按需加载。
+
+### Pi（`~/.agents/skills`）
 ```
 /skill:swe-review-review   <prompt>
 ```

@@ -133,6 +133,9 @@ def test_shard_scope_header_states_the_boundary():
 
 GOOD_SCORES = {k: {"score": max(1, m // 2), "max": m, "reason": "r"}
                for k, m in SCORE_DIMENSIONS.items()}
+#: Full marks: for tests that need an approving decision under the score floor.
+FULL_SCORES = {k: {"score": m, "max": m, "reason": "r"}
+               for k, m in SCORE_DIMENSIONS.items()}
 
 
 def _dim_sum(scores) -> float:
@@ -207,6 +210,34 @@ class _Adapter:
         return payload, {"total_tokens": 11}
 
 
+class _VerifyAwareAdapter(_Adapter):
+    """Shard/synthesis adapter that also answers independent verification calls."""
+
+    def __init__(self, *args, verdict="supported", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.verdict = verdict
+        self.verify_users = []
+
+    async def chat(self, system, user, max_tokens=4096, temperature=0.1):
+        if "## Candidate finding" in user:
+            self.verify_users.append(user)
+            verdict = {
+                "verdict": self.verdict, "reason": "candidate verified",
+                "call_chain": "input -> service -> defect",
+                "counterexample_check": "checked callers; no guard",
+                "impact": "wrong result on the allowed path",
+                "evidence": [
+                    {"role": "trigger", "quote": "new_a.py_0"},
+                    {"role": "effect", "quote": "new_a.py_1"},
+                ],
+            }
+            if self.verdict == "refuted":
+                verdict["evidence"] = [{"role": "counterexample",
+                                         "quote": "new_a.py_0"}]
+            return json.dumps(verdict), {"total_tokens": 13}
+        return await super().chat(system, user, max_tokens, temperature)
+
+
 #: `ReviewerSubAgent` floors the budget at 1000, so tests must stay above it or
 #: the reviewer and `plan_shards` would disagree about the split.
 BUDGET = 1_000
@@ -224,7 +255,7 @@ SMALL = _diff(("a.py", 1))
 
 def test_small_diff_does_not_shard():
     """Zero regression: under budget means the single-call path, untouched."""
-    approve = _engineering_payload([], decision="approve", total=90)
+    approve = _engineering_payload([], decision="approve", scores=FULL_SCORES)
     adapter = _Adapter(default=approve, synthesis=approve)
     rep = asyncio.run(_reviewer(adapter).execute({
         "issue": "i", "pr_title": "t", "pr_diff": SMALL}))
@@ -343,6 +374,43 @@ def test_duplicate_findings_across_shards_are_deduplicated():
     rep = asyncio.run(_reviewer(adapter).execute({
         "issue": "i", "pr_title": "t", "pr_diff": BIG}))
     assert sum(1 for f in rep.findings if f.title == "same issue") == 1
+
+
+def test_merge_records_decision_gate_when_partial_synthesis_scores_are_below_floor():
+    """A synthesis with only 4 numeric dimensions has no total at parse time.
+
+    `_synthesize_shards` then derives the total from those numeric entries; the
+    merge-level gate is what must downgrade and record it.
+    """
+    partial = dict(list(GOOD_SCORES.items())[:4])
+    synthesis = _engineering_payload([], decision="approve", scores=partial)
+    adapter = _Adapter(synthesis=synthesis)
+    rep = asyncio.run(_reviewer(adapter).execute({
+        "issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert rep.decision == "request_changes"
+    assert "decision_gate" in rep.summary
+    assert "total_score" in rep.summary["decision_gate"]
+
+
+def test_sharded_p1_finding_is_independently_verified_after_merge():
+    finding = _finding("P1 only visible in shard", "a.py")
+    finding["severity"] = "P1"
+    adapter = _VerifyAwareAdapter(
+        shard_findings={1: [finding]},
+        synthesis=_engineering_payload([], decision="approve", total=91),
+        verdict="supported",
+    )
+    rep = asyncio.run(_reviewer(
+        adapter, verify_findings=True, verify_max_findings=2,
+    ).execute({"issue": "i", "pr_title": "t", "pr_diff": BIG}))
+
+    assert len(adapter.verify_users) == 1
+    assert "P1 only visible in shard" in adapter.verify_users[0]
+    assert rep.finding_verification["checked"] == 1
+    assert rep.finding_verification["supported"] == 1
+    assert rep.findings[0].verification == "supported"
+    assert rep.decision == "request_changes"
 
 
 def test_findings_are_severity_ordered():
@@ -568,7 +636,7 @@ def test_findings_only_shard_payload_still_parses_and_merges():
                         2: [_finding("only shard 2", "b.py")]},
         default=_engineering_payload([]),
         shard_payload=lambda fs: _findings_only_payload(fs),
-        synthesis=_engineering_payload([], decision="approve", total=91),
+        synthesis=_engineering_payload([], decision="approve", scores=FULL_SCORES),
     )
     rep = asyncio.run(_reviewer(adapter).execute({
         "issue": "i", "pr_title": "t", "pr_diff": BIG}))
@@ -576,7 +644,7 @@ def test_findings_only_shard_payload_still_parses_and_merges():
     assert rep.parse_error is None
     # synthesis owns the global judgement
     assert rep.decision == "approve"
-    assert rep.total_score == _dim_sum(GOOD_SCORES)
+    assert rep.total_score == _dim_sum(FULL_SCORES)
 
 
 def test_shard_actions_are_stably_deduped_and_merged_with_synthesis():
@@ -652,7 +720,7 @@ def test_synthesis_owns_the_scores_even_when_a_shard_reports_its_own():
     """Shards may still emit scores; the global synthesis must win."""
     shard_scores = {k: {"score": 1, "max": m, "reason": "r"}
                     for k, m in SCORE_DIMENSIONS.items()}
-    synth_scores = {k: {"score": max(1, m // 2), "max": m, "reason": "r"}
+    synth_scores = {k: {"score": m, "max": m, "reason": "r"}
                     for k, m in SCORE_DIMENSIONS.items()}
     adapter = _Adapter(
         shard_findings={1: [_finding("f", "a.py")]},

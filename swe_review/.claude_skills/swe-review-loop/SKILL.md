@@ -76,6 +76,11 @@ Constructor vs `execute`: `LoopSkill(...)` sets the defaults for a reusable loop
 every one of them can be overridden per call through `execute(...)`.
 
 The CLI (`swe-review loop ...`) exposes the same surface — see `swe-review loop -h`.
+Pass `--verify-findings` (review/loop, engineering style only) to independently re-check every P0/P1 finding in a fresh context; see `swe-review-review` for the verdict semantics and `finding_verification` shape.
+
+## 复审核销（loop 自动）
+
+每轮 review 都是独立 fresh review（旧 findings 不进主 prompt）。loop 会维护 outstanding P0/P1 账本：本轮 review 若要为 `approve` / `approve_with_suggestions` 放行，ReviewerSubAgent 对账本中每条 P0/P1 各做一次 fresh-context closure 复核（只看当前 diff/context）。`fixed` / `refuted` 才清账；`still_present` 会按当前 change 重评 severity——P0/P1 重建 finding 并降级决策（P0→block，P1→request_changes），降到 P2–P4 则记为 `downgraded` 并不再阻断；`unverified` 仍阻断。账本跨轮保留、按 path（不含行号）+title+observation 前缀 去重（行号移动会刷新快照；同标题不同 observation 的问题不会互相覆盖），`cleared`/`downgraded` 时移除；结果写 `report.re_review` 与 `LoopIteration.audit`。
 
 ## Host mode — the current agent drives the whole loop (preferred interactively)
 
@@ -131,7 +136,10 @@ the repo would corrupt the verifier baseline.
   diff` stop often means the model emitted a structurally corrupt diff, which is
   rejected on purpose at the point of production rather than being handed to the
   verifier — see `swe_review/subagents/diff_validation.py`. Check `message` before
-  concluding the loop "hit its budget".
+  concluding the loop "hit its budget". A rejecting review with zero defects
+  stops with `review requested changes without actionable defects; loop stopped
+  instead of revising blind` — this covers both the score-floor downgrade and
+  refuted findings that leave nothing actionable.
 
 ## Notes that bite in practice
 

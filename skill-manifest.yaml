@@ -2,7 +2,8 @@
 #
 # This file is a *human + CI reference* for the Skill surface. The actual
 # CLI/agent consumable Skill files are .claude/skills/swe-review-*/SKILL.md
-# and (via install.sh) copied to ~/.claude/skills/ and ~/.pi/agent/skills/swe-review/.
+# and (via install.sh) symlinked to ~/.agents/skills/ (Pi/OpenCode/Cursor),
+# with ~/.claude/skills/ only for Claude Code (it does not read ~/.agents/skills/).
 
 manifest:
   name: swe-review
@@ -12,15 +13,15 @@ manifest:
 
 discovery_paths:
   claude_code:
-    - "~/.claude/skills/**/SKILL.md  (copied here by install.sh)"
+    - "~/.claude/skills/**/SKILL.md  (symlinked here by install.sh; Claude Code does not read ~/.agents/skills/)"
     - ".claude/skills/**/SKILL.md   (project-local, loaded on trust)"
   opencode:
-    - "~/.claude/skills/**/SKILL.md  (auto-loaded; install.sh copies here)"
+    - "~/.agents/skills/**/SKILL.md  (auto-loaded; symlinked here by install.sh)"
   cursor:
-    - "(no native skill loader — invoke via `swe-review review`/`loop` CLI which uses CursorAdapter)"
+    - "~/.agents/skills/**/SKILL.md  (auto-loaded; symlinked here by install.sh)"
   pi:
-    - "~/.pi/agent/skills/**/SKILL.md"
-    - "~/.pi/agent/skills/swe-review/swe-review-*/SKILL.md  (copied by PiAdapter.install_skills)"
+    - "~/.agents/skills/**/SKILL.md  (auto-loaded; symlinked here by install.sh)"
+    - "~/.agents/skills/swe-review-*/SKILL.md  (PiAdapter.install_skills copies/symlinks here)"
 
 # Run `./install.sh install` to populate the paths above.
 
@@ -88,7 +89,7 @@ adapters:
     cli: pi
     headless_flag: "--mode print"
     auto_installs_skills: true
-    skills_root: ~/.pi/agent/skills/swe-review
+    skills_root: ~/.agents/skills
   - name: shell
     class: swe_review.tools.shell_tools:ShellTools
     note: "No LLM — placeholder for offline tests."

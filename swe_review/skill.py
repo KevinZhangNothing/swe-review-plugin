@@ -13,6 +13,7 @@ from dataclasses import dataclass, asdict
 
 from .subagents.reviewer_agent import (
     ReviewerSubAgent, ReviewReport, DECISION_CHOICES,
+    DEFAULT_VERIFY_MAX_FINDINGS,
 )
 from .subagents.reviser_agent import ReviserSubAgent, RevisedPR
 from .subagents.explorer_agent import ExplorerSubAgent, ExplorationResult
@@ -174,7 +175,9 @@ class ReviewSkill:
                  prompt_style: str = "engineering",
                  shard_large_diffs: bool = True,
                  shard_budget_chars: int = DEFAULT_SHARD_BUDGET_CHARS,
-                 shard_concurrency: int = DEFAULT_SHARD_CONCURRENCY):
+                 shard_concurrency: int = DEFAULT_SHARD_CONCURRENCY,
+                 verify_findings: bool = False,
+                 verify_max_findings: int = DEFAULT_VERIFY_MAX_FINDINGS):
         self.tool = tool_adapter or BaseAdapter()
         self.explore_skill = explore_skill or ExploreSkill()
         self.analyze_skill = analyze_skill or AnalyzeSkill()
@@ -188,6 +191,8 @@ class ReviewSkill:
             shard_large_diffs=shard_large_diffs,
             shard_budget_chars=shard_budget_chars,
             shard_concurrency=shard_concurrency,
+            verify_findings=verify_findings,
+            verify_max_findings=verify_max_findings,
         )
 
     async def execute(
@@ -202,6 +207,7 @@ class ReviewSkill:
         prompt_style: Optional[str] = None,
         deep: bool = False,
         repo_context: Optional[Dict[str, Any]] = None,
+        prior_findings: Optional[List[Dict[str, Any]]] = None,
     ) -> SkillResult:
         """deep=True 时返回论文 nested schema（decision:{recommendation,confidence}）
 
@@ -222,6 +228,8 @@ class ReviewSkill:
         }
         if repo_context is not None:
             ctx["repo_context"] = repo_context
+        if prior_findings:
+            ctx["prior_findings"] = prior_findings
         report: ReviewReport = await self.subagent.execute(ctx)
         # Deterministic grounding: verify/relocate finding locations against
         # the real workspace before serialization (no LLM cost).
