@@ -65,6 +65,14 @@ def test_split_keeps_a_format_patch_preamble():
     assert len(blocks) == 1
 
 
+def test_split_handles_raw_unified_diff_without_git_headers():
+    raw = ("--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+           "--- a/y.py\n+++ b/y.py\n@@ -1 +1 @@\n-c\n+d\n")
+    preamble, blocks = split_file_blocks(raw)
+    assert preamble == ""
+    assert [p for p, _ in blocks] == ["x.py", "y.py"]
+
+
 def test_split_handles_empty_and_bare_hunk():
     assert split_file_blocks("") == ("", [])
     bare = "@@ -1 +1 @@\n-a\n+b\n"
@@ -749,3 +757,19 @@ def test_fallback_declares_missing_scores_when_shards_report_findings_only():
     assert [f.title for f in rep.findings] == ["kept"]
     assert "scores are unavailable" in rep.summary["overall_assessment"]
     assert rep.decision == "request_changes"   # strictest shard decision preserved
+
+
+def test_raw_unified_diff_hunk_lines_that_look_like_headers_do_not_split():
+    raw = ("--- a/real.py\n+++ b/real.py\n"
+           "@@ -1,2 +1,2 @@\n keep\n--- a/b.py\n+++ b/c.py\n"
+           "\\ No newline at end of file\n")
+    preamble, blocks = split_file_blocks(raw)
+    assert [p for p, _ in blocks] == ["real.py"]
+    assert "--- a/b.py" in blocks[0][1]
+
+
+def test_raw_unified_diff_blank_context_line_does_not_break_split():
+    raw = ("--- a/x.py\n+++ b/x.py\n@@ -1,3 +1,3 @@\n line1\n\n-old\n+new\n"
+           "--- a/y.py\n+++ b/y.py\n@@ -1 +1 @@\n-c\n+d\n")
+    _pre, blocks = split_file_blocks(raw)
+    assert [p for p, _ in blocks] == ["x.py", "y.py"]

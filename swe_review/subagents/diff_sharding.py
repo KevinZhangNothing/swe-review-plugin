@@ -24,6 +24,7 @@ Rules — all deterministic, because orchestration must not be left to a model:
     rather than being split (flagged so callers can surface it).
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
@@ -89,7 +90,9 @@ def split_file_blocks(pr_diff: str) -> Tuple[str, List[Tuple[str, str]]]:
 
     Returns `(preamble, [(path, block), ...])`. The preamble is everything before
     the first `diff --git` header (usually empty, but `git format-patch` output
-    has one) and is preserved rather than dropped.
+    has one) and is preserved rather than dropped. A raw unified diff without
+    `diff --git` lines falls back to splitting on real `---`/`+++` pairs at
+    hunk boundaries.
     """
     if not pr_diff:
         return "", []
@@ -117,8 +120,83 @@ def split_file_blocks(pr_diff: str) -> Tuple[str, List[Tuple[str, str]]]:
     if current_path or current_lines:
         flush()
 
+    if not blocks:
+        # A raw unified diff has no `diff --git` lines: split on the
+        # `--- file` / `+++ file` pair instead of folding every file into one
+        # preamble block. A bare hunk (no file headers at all) still stays
+        # preamble-only.
+        raw_preamble, raw_blocks = _split_unified_file_blocks(pr_diff)
+        if raw_blocks:
+            return raw_preamble, raw_blocks
+
     preamble = "\n".join(preamble_lines)
     return preamble, blocks
+
+
+def _strip_diff_path(value: str) -> str:
+    """`a/x.py` / `b/x.py` / `x.py	2026-01-01` -> `x.py`; /dev/null -> ""."""
+    token = value.strip().split("\t", 1)[0].strip()
+    if not token or token == "/dev/null":
+        return ""
+    if token.startswith(("a/", "b/")):
+        return token[2:]
+    return token
+
+
+def _split_unified_file_blocks(pr_diff: str):
+    """Split a raw unified diff (no `diff --git` lines) on real file boundaries."""
+    lines = pr_diff.split("\n")
+    starts = []
+    i = 0
+    old_left = 0
+    new_left = 0
+    in_hunk = False
+    while i < len(lines):
+        line = lines[i]
+        if in_hunk:
+            # Inside a hunk a line starting `--- `/`+++ ` can be source content
+            # (e.g. a removed `-- comment`). Track the @@ counts so only a
+            # real file boundary can start a new block.
+            if not line.startswith("\\"):
+                if line.startswith("-"):
+                    old_left -= 1
+                elif line.startswith("+"):
+                    new_left -= 1
+                elif line.startswith(" ") or line == "":
+                    # A context line whose trailing space was stripped shows up as "".
+                    old_left -= 1
+                    new_left -= 1
+                if old_left <= 0 and new_left <= 0:
+                    in_hunk = False
+            i += 1
+            continue
+        header = _HUNK_HEADER_RE.match(line)
+        if header:
+            old_left = int(header.group(2)) if header.group(2) is not None else 1
+            new_left = int(header.group(4)) if header.group(4) is not None else 1
+            in_hunk = old_left > 0 or new_left > 0
+            i += 1
+            continue
+        if (line.startswith("--- ") and i + 1 < len(lines)
+                and lines[i + 1].startswith("+++ ")):
+            old_path = _strip_diff_path(line[4:])
+            new_path = _strip_diff_path(lines[i + 1][4:])
+            path = new_path or old_path
+            if path:
+                starts.append((i, path))
+                i += 2
+                continue
+        i += 1
+    if not starts:
+        return "", []
+    blocks = []
+    for n, (at, path) in enumerate(starts):
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(lines)
+        blocks.append((path, "\n".join(lines[at:end])))
+    return "\n".join(lines[:starts[0][0]]), blocks
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _path_from_header(line: str) -> str:
@@ -165,6 +243,14 @@ def plan_shards(pr_diff: str, budget_chars: int = DEFAULT_SHARD_BUDGET_CHARS) ->
         shards.append(DiffShard(index=i, total=total, files=files, diff=text,
                                 chars=chars, oversized=chars > budget))
     return shards
+
+
+MIN_SHARD_BUDGET_CHARS = 1_000
+
+
+def normalize_shard_budget(budget_chars: int) -> int:
+    """The review-facing floor for a shard budget (CLI help: below 1,000 is raised)."""
+    return max(MIN_SHARD_BUDGET_CHARS, int(budget_chars))
 
 
 def should_shard(pr_diff: str, budget_chars: int = DEFAULT_SHARD_BUDGET_CHARS) -> bool:

@@ -13,6 +13,8 @@ SWE-Review 是面向 AI 代码改动的审查与修订工具：接收 Issue 和�
 - **证据约束的结论**：默认 `engineering` 模式输出 8 维 100 分评分、P0–P4 findings、Hard Gate 和 4 档决策；无法证明真实可达与影响的问题不能作为阻断项。
 - **可选复核与闭环**：`--verify-findings` 独立复查最多 8 个 P0/P1 候选；闭环会在批准前逐条核销上一轮的 P0/P1，避免问题因“本轮没再提”而消失。
 - **大改动无损分片**：`engineering` 模式下，diff 超过预算时按文件边界并发审查，findings 由确定性规则合并，再由 synthesis 统一评分与定级。
+- **覆盖账本与预算门**：每份报告附 `review_manifest`（`selected` / `completed` / `failed[].class` / `excluded` / `coverage_rate`）；覆盖不完整时批准被强制降级为 `request_changes`，`loop` 在预算耗尽时以 `review_incomplete` 停止。`--max-tokens-budget` 在发请求前按 chars/4 预留估算、返回后按报告用量结算，装不下的文件记 `budget_exhausted`，已完成的 findings 保留。
+- **零模型预检**：`swe-review preview` 给出会审文件、分片计划、适用与被跳过的规则及 token 下界估算，不调用 LLM。
 - **可替换后端与可验证结果**：支持 4 个 CLI 后端、Host 模式和 Python API；闭环记录每轮结果、token 用量与实际执行的策略，并用 `verification_status` 区分测试通过与仅补丁可应用。
 
 ## 闭环策略
@@ -59,6 +61,14 @@ swe-review review \
 
 结果以结构化 JSON 输出到 stdout。`--tool` 默认 `auto`，依次探测 `claude-code → cursor → opencode → pi` 并选择第一个可用后端；探测不会回退到 `shell` 或 `host`。没有可用 CLI 时命令以退出码 2 失败，可显式指定后端或改用 Host 模式。
 
+**先看这次会审什么（零模型）**
+
+```bash
+swe-review preview --pr-diff ./fix.diff --repo-path .
+```
+
+`preview` 不调用任何模型：输出会审文件、分片计划（`sharding.would_shard` / `units`）、适用规则与因被本次 diff 修改而跳过的规则（`rules.skipped`，带原因）以及 chars/4 的 token 下界估算。
+
 **运行完整闭环**
 
 ```bash
@@ -87,6 +97,7 @@ swe-review loop \
 | --- | --- |
 | `list-tools` / `health` | 查看后端状态 / 发送一次小请求做实测 |
 | `review` | 审查候选 diff，输出结构化报告 |
+| `preview` | 零模型预检：会审文件、分片计划、适用规则与 token 估算 |
 | `revise` | 根据审查报告修订补丁 |
 | `loop` | 运行生成、审查、修订与验证闭环 |
 | `verify` | 在沙箱中应用补丁并运行构建检查与测试 |
@@ -123,8 +134,11 @@ swe-review verify \
 | `--verify-findings` | 用全新上下文独立复核 P0/P1 候选（最多 8 个，仅 `engineering`；`review` / `loop`）。 |
 | `--deep` | 返回嵌套 schema：`decision.recommendation` / `confidence` 与对象形式的 location（`review`）。 |
 | `--no-shard`、`--shard-budget`、`--shard-concurrency` | 控制大 diff 分片（仅 `engineering`）：默认超过 400,000 字符按文件分片，并发 4。 |
+| `--max-tokens-budget` | 单次 review 的软 token 上限（`review` / `loop`，默认不限，0 同不限）。审查单元（单次/分片 review、synthesis、逐 finding 复核/closure）调用前按 chars/4 估算并预留，返回后按适配器报告的 `total_tokens` 结算；装不下的文件记 `failed(budget_exhausted)`，已完成 findings 保留。 |
 | `--sandbox` / `--no-sandbox` | 验证是否在临时副本中应用补丁；默认开启沙箱。 |
 | `--test-info` / `--test-runner` | 指定验证测试清单与执行命令模板（`verify` / `loop`）。 |
+
+`review` 报告的 `review_manifest` 是逐文件覆盖账本：`selected`（应审文件）、`completed`、`failed`（`{path, class, reason}`；class 为 `parse_error` / `shard_error` / `truncated_response` / `budget_exhausted` / `not_reviewed`）、`excluded`（`{path, reason}`；当前 reviewer 不按路径排除文件，故为空，规则文件被跳过见 `preview.rules.skipped`）、`complete`、`terminal_state`（`complete` / `partial` / `failed`）与 `coverage_rate`。只要 `complete=false`，报告不会以批准结束（`summary.coverage_gate` 说明原因）；预算耗尽时 `loop` 以 `final_decision="review_incomplete"` 结束，已完成分片的 findings 仍在各轮 `review_payload` 中。
 
 ### Host 模式
 

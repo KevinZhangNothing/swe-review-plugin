@@ -40,10 +40,12 @@ from .diff_sharding import (
     DEFAULT_SHARD_BUDGET_CHARS,
     DEFAULT_SHARD_CONCURRENCY,
     DiffShard,
+    normalize_shard_budget,
     plan_shards,
     should_shard,
 )
 from .engineering_prompt import parse_diff_files, strip_fences, truncate_json_text
+from .review_manifest import build_review_manifest, diff_paths_for_manifest
 from ..tools.base import accum_usage
 from ..tools.host_adapter import HostTurnRequired
 from ._protocol import raise_protocol_signals
@@ -98,6 +100,7 @@ def _verification_audit(candidate_count: int = 0, checked: int = 0,
            for verdict in VERIFICATION_VERDICTS},
         "verdicts": list(verdicts or []),
     }
+
 
 # Engineering scoring dimensions live in `engineering_prompt`, which renders them
 # into the output contract; re-exported here because callers (and tests) import
@@ -296,6 +299,9 @@ class ReviewReport:
     # re-rated P0/P1 or unverified re-open the finding and withhold the approval;
     # still_present re-rated P2-P4 is `downgraded` (kept as a finding, no block).
     re_review: Dict[str, Any] = field(default_factory=dict)
+    # Per-file coverage ledger: selected/completed/failed/excluded plus a
+    # terminal state derived only from that ledger (see review_manifest.py).
+    review_manifest: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.timestamp:
@@ -366,6 +372,8 @@ class ReviewReport:
             payload["finding_verification"] = self.finding_verification
         if self.re_review:
             payload["re_review"] = self.re_review
+        if self.review_manifest:
+            payload["review_manifest"] = self.review_manifest
         return payload
 
     def to_json(self, indent: int = 2, deep: bool = False) -> str:
@@ -424,6 +432,130 @@ def _cap_confidence_for_evidence(report: "ReviewReport") -> None:
         f"{report.confidence:.2f} -> {ceiling:.2f} "
         f"({'exploration degraded' if report.exploration_degraded else 'evidence truncated'})")
     report.confidence = ceiling
+
+
+def _enforce_coverage_gate(report: "ReviewReport") -> None:
+    """Withhold approval when the per-file coverage ledger is incomplete.
+
+    The gate is derived from the manifest, never from the model's own
+    judgement. A complete ledger leaves the decision untouched.
+    """
+    manifest = report.review_manifest or {}
+    if not manifest or manifest.get("complete", True):
+        return
+    report.summary = dict(report.summary or {})
+    failed = manifest.get("failed") or []
+    detail = ", ".join(
+        f"{item.get('path') or '<diff>'} ({item.get('class', 'unknown')})"
+        for item in failed[:6]
+    )
+    selected = len(manifest.get("selected") or [])
+    completed = len(manifest.get("completed") or [])
+    note = (f"review coverage incomplete: {completed}/{selected} selected files "
+            f"completed" + (f"; {detail}" if detail else ""))
+    if report.decision in DECISION_APPROVING:
+        note += "; approving decision withheld"
+        report.decision = "request_changes"
+    report.summary["coverage_gate"] = note
+
+
+def _single_call_manifest(report: "ReviewReport", pr_diff: str) -> Dict[str, Any]:
+    """Coverage ledger for the one-request review path."""
+    selected = diff_paths_for_manifest(pr_diff)
+    failure_class = ""
+    reason = ""
+    if report.parse_error:
+        failure_class, reason = "parse_error", str(report.parse_error)[:_EXC_DETAIL_CHARS]
+    elif report.truncated_repair:
+        failure_class = "truncated_response"
+        reason = "review output was truncated; the tail is unverified"
+    if not failure_class:
+        return build_review_manifest(selected, completed=selected)
+    # Empty `selected` (bare hunk) still yields a global failure entry.
+    failed = _failure_entries(selected, failure_class, reason)
+    return build_review_manifest(selected, failed=failed)
+
+
+def _failure_entries(paths: List[str], failure_class: str,
+                     reason: str) -> List[Dict[str, Any]]:
+    reason = str(reason)[:_EXC_DETAIL_CHARS]
+    if not paths:
+        return [{"path": None, "class": failure_class, "reason": reason}]
+    return [{"path": path, "class": failure_class, "reason": reason}
+            for path in paths]
+
+
+def _prompt_token_estimate(system_prompt: str, user_prompt: str) -> int:
+    """Cheap prompt-size estimate — same chars/4 convention as the adapters'."""
+    return max(1, (len(system_prompt or "") + len(user_prompt or "")) // 4)
+
+
+def _usage_total_tokens(usage: Optional[Dict[str, Any]]) -> int:
+    """Numeric total tokens from an adapter-reported usage dict (0 if absent)."""
+    if not isinstance(usage, dict):
+        return 0
+
+    def _num(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        return max(0, int(round(value)))
+
+    total = _num(usage.get("total_tokens"))
+    if total:
+        return total
+    return _num(usage.get("prompt_tokens")) + _num(usage.get("completion_tokens"))
+
+
+class _TokenBudget:
+    """Soft per-review token ceiling with reserved estimates for in-flight calls.
+
+    Before a call is dispatched its prompt estimate is reserved; after it
+    returns the actual reported total replaces the estimate. A call that cannot
+    be afforded is not made and its files are classified budget_exhausted.
+    The ceiling is soft: completion tokens or retries can push a dispatched
+    call past it after the fact. With no limit set every call is allowed.
+    """
+
+    def __init__(self, limit: Optional[int] = None):
+        self.limit = int(limit) if limit and int(limit) > 0 else None
+        self.used = 0
+        self.reserved = 0
+        self.denials = 0
+
+    def can_afford(self, estimate: int) -> bool:
+        if self.limit is None:
+            return True
+        return self.used + self.reserved + max(1, int(estimate)) <= self.limit
+
+    def try_reserve(self, estimate: int) -> bool:
+        if not self.can_afford(estimate):
+            self.denials += 1
+            return False
+        self.reserved += max(1, int(estimate))
+        return True
+
+    def settle(self, estimate: int, usage: Optional[Dict[str, Any]] = None) -> None:
+        self.reserved = max(0, self.reserved - max(1, int(estimate)))
+        actual = _usage_total_tokens(usage)
+        self.used += actual if actual > 0 else max(1, int(estimate))
+
+    def exhausted(self) -> bool:
+        if self.limit is None:
+            return False
+        return self.used + self.reserved >= self.limit
+
+
+def _budget_summary(stage: str, budget: _TokenBudget, reason: str,
+                    **extra: Any) -> Dict[str, Any]:
+    """One schema for summary['budget_exhausted'] on every report path."""
+    out: Dict[str, Any] = {
+        "stage": stage,
+        "reason": reason,
+        "max_tokens_budget": budget.limit,
+        "used_tokens": budget.used,
+    }
+    out.update(extra)
+    return out
 
 
 def _normalize_location_flat(loc: Any) -> str:
@@ -701,6 +833,7 @@ class ReviewerSubAgent:
         shard_concurrency: int = DEFAULT_SHARD_CONCURRENCY,
         verify_findings: bool = False,
         verify_max_findings: int = DEFAULT_VERIFY_MAX_FINDINGS,
+        max_tokens_budget: Optional[int] = None,
     ):
         if prompt_style not in PROMPT_STYLE_CHOICES:
             raise ValueError(
@@ -720,13 +853,19 @@ class ReviewerSubAgent:
         # at all (repo_context 60k, exploration 40k, reviser diff 50k), so a big
         # change both blew the context and serialised into one slow request.
         self.shard_large_diffs = bool(shard_large_diffs)
-        self.shard_budget_chars = max(1_000, int(shard_budget_chars))
+        self.shard_budget_chars = normalize_shard_budget(shard_budget_chars)
         self.shard_concurrency = max(1, int(shard_concurrency))
         # Opt-in depth pass: re-check P0/P1 candidates in a fresh context and
         # drop only those the independent verifier refutes. Default off because
         # every candidate costs another adapter call.
         self.verify_findings = bool(verify_findings)
         self.verify_max_findings = max(0, int(verify_max_findings))
+        # Optional soft per-review token ceiling. 0 / None = unlimited.
+        if max_tokens_budget is not None and int(max_tokens_budget) < 0:
+            raise ValueError("max_tokens_budget must be >= 0 (0 disables)")
+        self.max_tokens_budget: Optional[int] = (
+            int(max_tokens_budget) if max_tokens_budget else None
+        )
         self.name = "reviewer"
         self.capabilities = [
             "analyze_diff",
@@ -866,6 +1005,7 @@ class ReviewerSubAgent:
         # engineering-only on purpose: the shard prompt is built from the
         # engineering template, and quietly imposing it on the legacy
         # concise/detailed styles would change their semantics without saying so.
+        budget = _TokenBudget(self.max_tokens_budget)
         if (self.shard_large_diffs
                 and prompt_style == "engineering"
                 and should_shard(pr_diff, self.shard_budget_chars)):
@@ -876,25 +1016,43 @@ class ReviewerSubAgent:
                 pr_diff=pr_diff,
                 repo_context=repo_context,
                 analysis=analysis,
+                budget=budget,
             )
         else:
             # engineering reports (8 scored dimensions + findings) need more
             # completion budget than the legacy bug-centric styles.
             max_tokens = 8192 if prompt_style == "engineering" else 4096
-            report, _usage, response = await self._review_once(
-                system_prompt, user_prompt, max_tokens, prompt_style
-            )
-            report.raw_response = response
+            estimate = _prompt_token_estimate(system_prompt, user_prompt)
+            if budget.try_reserve(estimate):
+                report, _usage, response = await self._review_once(
+                    system_prompt, user_prompt, max_tokens, prompt_style
+                )
+                budget.settle(estimate, _usage)
+                report.raw_response = response
+            else:
+                report = self._budget_exhausted_report(
+                    pr_diff, prompt_style, estimate, budget
+                )
 
         report.exploration_steps = exploration_steps
         report.exploration_truncated = bool(repo_context.get("truncated"))
         report.exploration_degraded = str(repo_context.get("exploration_degraded") or "")
         report.tool_name = str(getattr(self.tool_adapter, "name", "") or "")
+        # Attach the per-file coverage ledger for paths that did not build one
+        # themselves (the single-call path and the one-shard fallback). The
+        # coverage gate then refuses approval on an incomplete ledger.
+        if not report.review_manifest:
+            report.review_manifest = _single_call_manifest(report, pr_diff)
+        _enforce_coverage_gate(report)
         _cap_confidence_for_evidence(report)
         if (self.verify_findings
                 and prompt_style == "engineering"
                 and self.tool_adapter
                 and not report.parse_error):
+            # No pass-level budget shortcut: _verify_candidate_findings owns the
+            # one disposition for unaffordable verification (unresolved verdicts
+            # for every candidate), whether the budget ran out earlier or at
+            # this candidate.
             await self._verify_candidate_findings(
                 report,
                 issue=issue,
@@ -902,6 +1060,7 @@ class ReviewerSubAgent:
                 pr_body=pr_body,
                 pr_diff=pr_diff,
                 repo_context=repo_context,
+                budget=budget,
             )
         # Re-review closure gate. The fresh review above never saw these prior
         # findings (no anchoring). Only when it would APPROVE do we pay for an
@@ -916,16 +1075,54 @@ class ReviewerSubAgent:
                 and self.tool_adapter and not report.parse_error
                 and not report.truncated_repair
                 and report.decision in DECISION_APPROVING):
-            await self._check_prior_blockers(
-                report,
-                prior_findings=prior_findings,
-                issue=issue,
-                pr_title=pr_title,
-                pr_body=pr_body,
-                pr_diff=pr_diff,
-                repo_context=repo_context,
-            )
+            if budget.exhausted():
+                report.summary = dict(report.summary or {})
+                report.summary["re_review_skipped"] = (
+                    "token budget exhausted before the prior-finding closure gate; "
+                    "approval withheld"
+                )
+                report.decision = "request_changes"
+            else:
+                await self._check_prior_blockers(
+                    report,
+                    prior_findings=prior_findings,
+                    issue=issue,
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    pr_diff=pr_diff,
+                    repo_context=repo_context,
+                    budget=budget,
+                )
         return report
+
+    def _budget_exhausted_report(
+        self, pr_diff: str, prompt_style: str, estimate: int, budget: _TokenBudget,
+    ) -> ReviewReport:
+        """Report for a review that could not afford its first model call."""
+        selected = diff_paths_for_manifest(pr_diff)
+        reason = (
+            f"token budget exhausted before review: estimated prompt {estimate} "
+            f"tokens, budget {budget.limit}, used {budget.used}"
+        )
+        failed = _failure_entries(selected, "budget_exhausted", reason)
+        return ReviewReport(
+            decision="request_changes",
+            confidence=0.0,
+            summary={
+                "overall_assessment": (
+                    "Review skipped: token budget exhausted before the first "
+                    f"model call (estimated prompt {estimate} tokens, budget "
+                    f"{budget.limit})."
+                ),
+                "budget_exhausted": _budget_summary(
+                    "review", budget, reason,
+                    estimated_prompt_tokens=estimate,
+                ),
+            },
+            prompt_style=prompt_style,
+            aggregation_mode="deterministic",
+            review_manifest=build_review_manifest(selected, failed=failed),
+        )
 
     async def _verify_candidate_findings(
         self,
@@ -936,6 +1133,7 @@ class ReviewerSubAgent:
         pr_body: str,
         pr_diff: str,
         repo_context: Dict[str, Any],
+        budget: Optional[_TokenBudget] = None,
     ) -> None:
         """Fresh-context challenge for P0/P1 findings (opt-in, in-place).
 
@@ -963,8 +1161,10 @@ class ReviewerSubAgent:
         unavailable = ""
 
         for finding in selected:
+            if (not unavailable and budget is not None
+                    and budget.exhausted()):
+                unavailable = "verifier unavailable: token budget exhausted"
             if not unavailable:
-                attempted += 1
                 # Prompt construction is local code, not adapter I/O: a bug here
                 # must surface instead of being mislabeled "verifier unavailable".
                 candidate_dict = finding.to_dict()
@@ -978,34 +1178,44 @@ class ReviewerSubAgent:
                     repo_context=repo_context,
                     diff_budget_chars=self.shard_budget_chars,
                 )
-                # Ground against exactly the diff/context bytes the verifier
-                # was shown (post json.dumps/truncation), not the raw inputs.
-                quote_lines = _verification_quote_lines(
-                    engineering_prompt.verifier_material_from_prompt(user_prompt), {}
-                )
-                try:
-                    response, call_usage = await self._call_ai_tool_with_retries(
-                        system_prompt, user_prompt,
-                        max_tokens=VERIFICATION_MAX_TOKENS,
-                    )
-                except HostTurnRequired:
-                    raise
-                except Exception as exc:
-                    # Verification is advisory depth. An adapter failure must not
-                    # turn a usable review into a crash, nor pretend the finding
-                    # was confirmed: record all remaining candidates unresolved.
-                    unavailable = f"verifier unavailable: {_safe_exc_summary(exc)}"
+                estimate = _prompt_token_estimate(system_prompt, user_prompt)
+                if budget is not None and not budget.try_reserve(estimate):
+                    unavailable = "verifier unavailable: token budget exhausted"
                     proof = _unresolved_verification(unavailable)
                 else:
-                    usage = _merge_token_usage(usage, call_usage)
-                    proof = _parse_finding_verification(response)
-                    if proof["verdict"] in ("supported", "refuted") and any(
-                            not _verification_quote_is_grounded(item["quote"], quote_lines)
-                            for item in proof["evidence"]):
-                        proof = _unresolved_verification(
-                            "verifier evidence quote was not found in the supplied "
-                            "diff/context"
+                    attempted += 1
+                    # Ground against exactly the diff/context bytes the verifier
+                    # was shown (post json.dumps/truncation), not the raw inputs.
+                    quote_lines = _verification_quote_lines(
+                        engineering_prompt.verifier_material_from_prompt(user_prompt), {}
+                    )
+                    call_usage = None
+                    try:
+                        response, call_usage = await self._call_ai_tool_with_retries(
+                            system_prompt, user_prompt,
+                            max_tokens=VERIFICATION_MAX_TOKENS,
                         )
+                    except HostTurnRequired:
+                        raise
+                    except Exception as exc:
+                        # Verification is advisory depth. An adapter failure must not
+                        # turn a usable review into a crash, nor pretend the finding
+                        # was confirmed: record all remaining candidates unresolved.
+                        unavailable = f"verifier unavailable: {_safe_exc_summary(exc)}"
+                        proof = _unresolved_verification(unavailable)
+                    else:
+                        usage = _merge_token_usage(usage, call_usage)
+                        proof = _parse_finding_verification(response)
+                        if proof["verdict"] in ("supported", "refuted") and any(
+                                not _verification_quote_is_grounded(item["quote"], quote_lines)
+                                for item in proof["evidence"]):
+                            proof = _unresolved_verification(
+                                "verifier evidence quote was not found in the supplied "
+                                "diff/context"
+                            )
+                    finally:
+                        if budget is not None:
+                            budget.settle(estimate, call_usage)
             else:
                 proof = _unresolved_verification(unavailable)
 
@@ -1044,6 +1254,7 @@ class ReviewerSubAgent:
         pr_body: str,
         pr_diff: str,
         repo_context: Dict[str, Any],
+        budget: Optional[_TokenBudget] = None,
     ) -> None:
         """Re-review closure gate for outstanding prior P0/P1 findings.
 
@@ -1073,7 +1284,6 @@ class ReviewerSubAgent:
             fid = str(prior_finding.get("id") or f"F{idx + 1}")
             proof: Dict[str, Any]
             if not unavailable:
-                attempted += 1
                 system_prompt = engineering_prompt.prior_closure_system_prompt()
                 user_prompt = engineering_prompt.prior_closure_user_prompt(
                     finding=prior_finding,
@@ -1084,31 +1294,41 @@ class ReviewerSubAgent:
                     repo_context=repo_context,
                     diff_budget_chars=self.shard_budget_chars,
                 )
-                # Ground against exactly the bytes this verifier saw.
-                quote_lines = _verification_quote_lines(
-                    engineering_prompt.verifier_material_from_prompt(user_prompt),
-                    {},
-                )
-                try:
-                    response, call_usage = await self._call_ai_tool_with_retries(
-                        system_prompt, user_prompt,
-                        max_tokens=VERIFICATION_MAX_TOKENS,
-                    )
-                except HostTurnRequired:
-                    raise
-                except Exception as exc:
-                    unavailable = f"closure verifier unavailable: {_safe_exc_summary(exc)}"
+                estimate = _prompt_token_estimate(system_prompt, user_prompt)
+                if budget is not None and not budget.try_reserve(estimate):
+                    unavailable = "closure verifier unavailable: token budget exhausted"
                     proof = _unresolved_prior_closure(unavailable)
                 else:
-                    usage = _merge_token_usage(usage, call_usage)
-                    proof = _parse_prior_closure_verification(response)
-                    if proof["verdict"] in ("still_present", "fixed", "refuted") and any(
-                            not _verification_quote_is_grounded(item["quote"], quote_lines)
-                            for item in proof["evidence"]):
-                        proof = _unresolved_prior_closure(
-                            "closure verifier evidence quote was not found in the "
-                            "supplied current diff/context"
+                    attempted += 1
+                    # Ground against exactly the bytes this verifier saw.
+                    quote_lines = _verification_quote_lines(
+                        engineering_prompt.verifier_material_from_prompt(user_prompt),
+                        {},
+                    )
+                    call_usage = None
+                    try:
+                        response, call_usage = await self._call_ai_tool_with_retries(
+                            system_prompt, user_prompt,
+                            max_tokens=VERIFICATION_MAX_TOKENS,
                         )
+                    except HostTurnRequired:
+                        raise
+                    except Exception as exc:
+                        unavailable = f"closure verifier unavailable: {_safe_exc_summary(exc)}"
+                        proof = _unresolved_prior_closure(unavailable)
+                    else:
+                        usage = _merge_token_usage(usage, call_usage)
+                        proof = _parse_prior_closure_verification(response)
+                        if proof["verdict"] in ("still_present", "fixed", "refuted") and any(
+                                not _verification_quote_is_grounded(item["quote"], quote_lines)
+                                for item in proof["evidence"]):
+                            proof = _unresolved_prior_closure(
+                                "closure verifier evidence quote was not found in the "
+                                "supplied current diff/context"
+                            )
+                    finally:
+                        if budget is not None:
+                            budget.settle(estimate, call_usage)
             else:
                 proof = _unresolved_prior_closure(unavailable)
 
@@ -1250,6 +1470,7 @@ class ReviewerSubAgent:
         pr_diff: str,
         repo_context: Dict[str, Any],
         analysis: Dict[str, Any],
+        budget: Optional[_TokenBudget] = None,
     ) -> ReviewReport:
         """Map-reduce review of a large change (engineering style only).
 
@@ -1261,7 +1482,14 @@ class ReviewerSubAgent:
                summary. If that call fails, a deterministic worst-case aggregation
                keeps the review usable instead of losing it.
         """
+        if budget is None:
+            budget = _TokenBudget(None)
         shards = plan_shards(pr_diff, self.shard_budget_chars)
+        selected_files: List[str] = []
+        for shard in shards:
+            for path in shard.files:
+                if path not in selected_files:
+                    selected_files.append(path)
         system_prompt = engineering_prompt.system_prompt(
             languages=engineering_prompt.detect_languages(pr_diff)
         )
@@ -1274,16 +1502,25 @@ class ReviewerSubAgent:
                 issue=issue, pr_title=pr_title, pr_body=pr_body, pr_diff=pr_diff,
                 repo_context=repo_context, analysis=analysis,
             )
+            estimate = _prompt_token_estimate(system_prompt, user_prompt)
+            if not budget.try_reserve(estimate):
+                return self._budget_exhausted_report(
+                    pr_diff, "engineering", estimate, budget)
             report, _u, response = await self._review_once(
                 system_prompt, user_prompt, max_tokens, "engineering"
             )
+            budget.settle(estimate, _u)
             report.raw_response = response
             return report
 
         semaphore = asyncio.Semaphore(max(1, self.shard_concurrency))
         token_usage: Dict[str, int] = {}
 
-        async def review_shard(shard: DiffShard) -> Tuple[DiffShard, ReviewReport, str]:
+        async def review_shard(
+            shard: DiffShard,
+        ) -> Tuple[DiffShard, str, Optional[ReviewReport], str]:
+            # Build the prompt only after a semaphore slot is free: a large diff
+            # must not materialize every shard's prompt in memory up front.
             async with semaphore:
                 prompt = engineering_prompt.user_prompt(
                     issue=issue, pr_title=pr_title, pr_body=pr_body,
@@ -1291,10 +1528,18 @@ class ReviewerSubAgent:
                     repo_context=_context_for_shard(repo_context, shard),
                     analysis=analysis, shard=shard.to_dict(),
                 )
-                rep, _usage, raw = await self._review_once(
-                    system_prompt, prompt, max_tokens, "engineering"
-                )
-                return shard, rep, raw
+                estimate = _prompt_token_estimate(system_prompt, prompt)
+                if not budget.try_reserve(estimate):
+                    return shard, "budget_exhausted", None, ""
+                try:
+                    rep, usage, raw = await self._review_once(
+                        system_prompt, prompt, max_tokens, "engineering"
+                    )
+                except BaseException:
+                    budget.settle(estimate, None)
+                    raise
+                budget.settle(estimate, usage)
+                return shard, "ok", rep, raw
 
         # One shard raising must not sink the whole review — same reasoning as
         # best_of_n's `return_exceptions=True`. BUT the protocol signal must not be
@@ -1315,32 +1560,73 @@ class ReviewerSubAgent:
 
         reports: List[ReviewReport] = []
         failed: List[str] = []
+        failed_entries: List[Dict[str, Any]] = []
+        completed_files: List[str] = []
         for shard, outcome in zip(shards, outcomes):
             if isinstance(outcome, BaseException):
-                failed.append(f"shard {shard.index}: {type(outcome).__name__}: {outcome}")
+                msg = f"shard {shard.index}: {type(outcome).__name__}: {outcome}"
+                failed.append(msg)
+                failed_entries.extend(
+                    _failure_entries(shard.files, "shard_error", msg))
                 continue
-            _shard, rep, _raw = outcome
+            _shard, status, rep, _raw = outcome
+            if status == "budget_exhausted":
+                failed.append(f"shard {shard.index}: budget_exhausted")
+                failed_entries.extend(_failure_entries(
+                    shard.files, "budget_exhausted",
+                    "token budget exhausted before dispatch"))
+                continue
+            assert rep is not None
             token_usage = _merge_token_usage(token_usage, rep.token_usage or {})
             if rep.parse_error:
                 failed.append(f"shard {shard.index}: {rep.parse_error}")
+                failed_entries.extend(
+                    _failure_entries(shard.files, "parse_error", rep.parse_error))
                 continue
+            if rep.truncated_repair:
+                failed_entries.extend(_failure_entries(
+                    shard.files, "truncated_response",
+                    "review output was truncated; the tail is unverified"))
+            else:
+                completed_files.extend(shard.files)
             reports.append(rep)
 
         if not reports:
             # No usable shard: report untrusted (withhold-approve holds downstream)
             # rather than inventing an approve.
+            only_budget = bool(failed_entries) and all(
+                f.get("class") == "budget_exhausted" for f in failed_entries)
+            summary: Dict[str, Any] = {"overall_assessment": (
+                "Token budget exhausted before any shard could be reviewed "
+                f"(budget {budget.limit})." if only_budget else
+                f"Sharded review produced no usable shard report "
+                f"({len(shards)} shards attempted)."
+            )}
+            if only_budget:
+                summary["budget_exhausted"] = _budget_summary(
+                    "review", budget,
+                    "token budget exhausted before any shard could be reviewed",
+                    shards=len(shards),
+                )
             return ReviewReport(
                 decision="request_changes",
                 confidence=0.0,
-                summary={"overall_assessment":
-                         f"Sharded review produced no usable shard report "
-                         f"({len(shards)} shards attempted)."},
+                summary=summary,
                 scores={},
                 findings=[],
                 defects=[],
                 token_usage=token_usage,
                 prompt_style="engineering",
-                parse_error="sharded_review_all_shards_failed: " + "; ".join(failed[:6]),
+                parse_error=None if only_budget else (
+                    "sharded_review_all_shards_failed: " + "; ".join(failed[:6])),
+                aggregation_mode="deterministic" if only_budget else "single_call",
+                review_manifest=build_review_manifest(
+                    selected_files,
+                    failed=failed_entries or [{
+                        "path": None, "class": "parse_error",
+                        "reason": "all shards failed",
+                    }],
+                ),
             )
 
         # Findings come from the deterministic merge, never from a model. A shard
@@ -1353,12 +1639,15 @@ class ReviewerSubAgent:
         ))
         untrusted = [r for r in reports if r.truncated_repair]
 
+        denials_before_synth = budget.denials
         synthesis, synth_usage = await self._synthesize_shards(
             issue=issue, pr_title=pr_title, pr_body=pr_body,
             findings=merged_findings, shards=shards, analysis=analysis,
             system_prompt=f"{system_prompt}\n\n{_SYNTHESIS_SYSTEM}",
             max_tokens=max_tokens,
+            budget=budget,
         )
+        synth_budget_denied = budget.denials > denials_before_synth
         token_usage = _merge_token_usage(token_usage, synth_usage)
 
         base = synthesis or self._worst_case_report(reports)
@@ -1387,6 +1676,11 @@ class ReviewerSubAgent:
             action[:RECOMMENDED_ACTION_CHARS_LIMIT] for action in merged_actions
         ))[:RECOMMENDED_ACTIONS_LIMIT]
         base.token_usage = token_usage
+        base.review_manifest = build_review_manifest(
+            selected_files,
+            completed=completed_files,
+            failed=failed_entries,
+        )
         base.prompt_style = "engineering"
         base.exploration_steps = 0
         # Provenance goes in `summary` because that is what reaches the caller —
@@ -1403,6 +1697,12 @@ class ReviewerSubAgent:
             f"{len(merged_findings)} findings merged"
             + ("" if synthesis else "; synthesis unavailable → deterministic aggregation")
         )
+        if synth_budget_denied:
+            base.summary["budget_exhausted"] = _budget_summary(
+                "synthesis", budget,
+                f"synthesis skipped: token budget exhausted after {budget.used} "
+                f"of {budget.limit} tokens",
+            )
         if failed:
             base.summary["degraded_shards"] = "; ".join(failed[:6])
         if untrusted:
@@ -1421,6 +1721,7 @@ class ReviewerSubAgent:
         analysis: Dict[str, Any],
         system_prompt: str,
         max_tokens: int,
+        budget: Optional[_TokenBudget] = None,
     ) -> Tuple[Optional[ReviewReport], Dict[str, int]]:
         """Turn per-shard findings into a global verdict in ONE call.
 
@@ -1432,34 +1733,45 @@ class ReviewerSubAgent:
             return None, {}
         prompt = _synthesis_user_prompt(issue, pr_title, pr_body, findings, shards,
                                         analysis)
+        estimate = _prompt_token_estimate(system_prompt, prompt)
+        if budget is not None and not budget.try_reserve(estimate):
+            return None, {}
         token_usage: Dict[str, int] = {}
-        for attempt in range(1, self.max_regen_attempts + 1):
-            response, usage = await self._call_ai_tool_with_retries(
-                # The engineering system prompt carries the JSON schema and the
-                # dimension definitions. Sending only the task framing produced a
-                # hollow-but-parseable answer (no scores, no summary) that the
-                # sanity gate accepts when the `scores` key is absent entirely.
-                system_prompt, prompt, max_tokens=max_tokens
-            )
-            token_usage = _merge_token_usage(token_usage, usage)
-            report = self._parse_response(response, token_usage,
-                                          prompt_style="engineering")
-            numeric = sum(1 for e in (report.scores or {}).values()
-                          if isinstance(e.get("score"), (int, float)))
-            if not report.parse_error and numeric >= 4:
-                # total_score is the report's contract; derive it when the model
-                # omitted it so a valid-but-partial synthesis stays usable.
-                if report.total_score is None and report.scores:
-                    vals = [e.get("score") for e in report.scores.values()
-                            if isinstance(e.get("score"), (int, float))]
-                    if vals:
-                        report.total_score = float(sum(vals))
-                report.findings = []
-                report.defects = []
-                return report, token_usage
-            if attempt < self.max_regen_attempts:
-                await asyncio.sleep(self.regen_backoff_seconds * attempt)
-        return None, token_usage
+        try:
+            for attempt in range(1, self.max_regen_attempts + 1):
+                response, usage = await self._call_ai_tool_with_retries(
+                    # The engineering system prompt carries the JSON schema and the
+                    # dimension definitions. Sending only the task framing produced a
+                    # hollow-but-parseable answer (no scores, no summary) that the
+                    # sanity gate accepts when the `scores` key is absent entirely.
+                    system_prompt, prompt, max_tokens=max_tokens
+                )
+                token_usage = _merge_token_usage(token_usage, usage)
+                report = self._parse_response(response, token_usage,
+                                              prompt_style="engineering")
+                numeric = sum(1 for e in (report.scores or {}).values()
+                              if isinstance(e.get("score"), (int, float)))
+                # A truncated synthesis is not a usable global verdict: its tail
+                # may hold findings, so retry the synthesis or fall back to the
+                # deterministic aggregation rather than calling coverage complete.
+                if (not report.parse_error and not report.truncated_repair
+                        and numeric >= 4):
+                    # total_score is the report's contract; derive it when the model
+                    # omitted it so a valid-but-partial synthesis stays usable.
+                    if report.total_score is None and report.scores:
+                        vals = [e.get("score") for e in report.scores.values()
+                                if isinstance(e.get("score"), (int, float))]
+                        if vals:
+                            report.total_score = float(sum(vals))
+                    report.findings = []
+                    report.defects = []
+                    return report, token_usage
+                if attempt < self.max_regen_attempts:
+                    await asyncio.sleep(self.regen_backoff_seconds * attempt)
+            return None, token_usage
+        finally:
+            if budget is not None:
+                budget.settle(estimate, token_usage)
 
     def _worst_case_report(self, reports: List[ReviewReport]) -> ReviewReport:
         """Deterministic aggregation used when synthesis is unavailable.
@@ -1896,17 +2208,25 @@ def _context_for_shard(repo_context: Dict[str, Any],
     contents of its own files; the global signals (keywords, root hints, call
     chain, test files) are small and stay so cross-cutting judgement is not lost.
     """
-    contents = repo_context.get("file_contents") or {}
-    if not contents:
-        return repo_context
     keep = set(shard.files)
-    narrowed = {k: v for k, v in contents.items() if k in keep}
-    if len(narrowed) == len(contents):
-        return repo_context
     out = dict(repo_context)
-    out["file_contents"] = narrowed
-    out["note"] = (f"file_contents narrowed to this shard's {len(narrowed)} "
-                   f"file(s) out of {len(contents)} in the change")
+    narrowed_parts: List[str] = []
+    # The line-range maps are per-file context too: leaving them global would
+    # re-send every other shard's ranges in every prompt and contradict the
+    # narrowed file_contents.
+    for key in ("file_contents", "file_context", "changed_regions"):
+        mapping = repo_context.get(key) or {}
+        if not isinstance(mapping, dict) or not mapping:
+            continue
+        narrowed = {k: v for k, v in mapping.items() if k in keep}
+        if len(narrowed) != len(mapping):
+            out[key] = narrowed
+            narrowed_parts.append(f"{key} {len(narrowed)}/{len(mapping)}")
+    if not narrowed_parts:
+        return repo_context
+    note = "shard context narrowed: " + ", ".join(narrowed_parts)
+    previous = repo_context.get("note")
+    out["note"] = f"{previous}; {note}" if previous else note
     return out
 
 

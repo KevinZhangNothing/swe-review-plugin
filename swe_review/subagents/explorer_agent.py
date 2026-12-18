@@ -16,6 +16,7 @@ Explorer SubAgent - 仓库探索 SubAgent
 """
 
 import ast
+import builtins as _builtins_mod
 import hashlib
 import os
 import re
@@ -25,6 +26,22 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 from .engineering_prompt import parse_diff_files
+from .explorer_context import (
+    FULL_FILE_MAX_LINES,
+    Hunk,
+    build_file_excerpt,
+    changed_regions_from_hunks,
+    is_test_path,
+    parse_diff_hunks,
+)
+
+
+_DOC_SUFFIXES = {".md", ".rst", ".txt", ".adoc"}
+
+
+def _is_doc_path(path: str) -> bool:
+    """Prose files: never evidence for code call graphs or reading hints."""
+    return Path(str(path or "")).suffix.lower() in _DOC_SUFFIXES
 
 
 @dataclass
@@ -36,6 +53,18 @@ class ExplorationResult:
     test_coverage_map: Dict[str, List[str]] = field(default_factory=dict)
     file_contents: Dict[str, str] = field(default_factory=dict)
     call_chain: List[Dict[str, str]] = field(default_factory=list)
+    call_chain_truncated: bool = False
+    # Diff coordinates (1-based starts + line counts), independent of whether
+    # the worktree has the candidate applied. file_context records which lines
+    # of each file_contents entry were actually shown to the reviewer.
+    changed_regions: Dict[str, List[Dict[str, int]]] = field(default_factory=dict)
+    file_context: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    context_budget: Dict[str, Any] = field(default_factory=dict)
+    test_coverage_basis: Dict[str, str] = field(default_factory=dict)
+    evidence_caveats: List[str] = field(default_factory=list)
+    # Transparent, low-confidence reading hints. Never a scalar score and
+    # never defect evidence; absent signals mean "no signal", not "safe".
+    risk_signals: List[Dict[str, Any]] = field(default_factory=list)
     keywords: List[str] = field(default_factory=list)
     root_hint: List[str] = field(default_factory=list)
     steps: int = 0
@@ -76,6 +105,18 @@ IGNORED_DIR_NAMES = (
 #: Hard ceiling on reported related files, kept small so one keyword cannot
 #: flood the reviewer's repo context.
 MAX_RELATED_FILES = 25
+
+#: The same-file call scan (Python AST, regex fallback) is a weak hint, so keep it small enough that
+#: five annotations per entry do not crowd out source context.
+MAX_CALL_CHAIN_PER_FILE = 8
+MAX_CALL_CHAIN_ENTRIES = 30
+
+#: Raw-character ceiling shared by every file_contents entry. Measured on a
+#: 312k-char / 28-file diff: 30k keeps the full indent=2 repo_context (without
+#: the redundant diff hunk map) under the reviewer's 60k truncation point while
+#: still including the main changed source files. The old code had no shared
+#: ceiling (25 files / 359k chars on that diff) and was cut off mid-JSON anyway.
+DEFAULT_MAX_TOTAL_FILE_CHARS = 30_000
 
 #: Roots that conventionally hold tests *separately* from the sources.
 TEST_ROOT_NAMES = ("tests", "test", "spec")
@@ -185,6 +226,10 @@ class ExplorerSubAgent:
         self.max_depth = int(self.config.get("max_depth", 5))
         self.max_files_read = int(self.config.get("max_files_read", 30))
         self.max_file_bytes = int(self.config.get("max_file_bytes", 30_000))
+        self.max_total_file_chars = int(self.config.get(
+            "max_total_file_chars", DEFAULT_MAX_TOTAL_FILE_CHARS))
+        self.full_file_max_lines = int(self.config.get(
+            "full_file_max_lines", FULL_FILE_MAX_LINES))
         self.grep_timeout = int(self.config.get("grep_timeout", 8))
         self.capabilities = [
             "file_search",
@@ -206,6 +251,8 @@ class ExplorerSubAgent:
 
         # 1) diff → 修改文件
         result.files_modified = parse_diff_files(pr_diff)
+        diff_hunks = parse_diff_hunks(pr_diff)
+        result.changed_regions = changed_regions_from_hunks(diff_hunks)
         if focus_files:
             for f in focus_files:
                 if f not in result.files_modified:
@@ -222,37 +269,50 @@ class ExplorerSubAgent:
         result.steps += 1
 
         # 3) 关键词 grep 找相关文件（cap by max_steps）
+        related_search_ran = False
         if result.keywords and max_steps > result.steps:
             related = self._search_related_files(result.keywords, time_budget=max_steps - result.steps)
             for p in related:
                 if p not in result.related_files and p not in result.files_modified:
                     result.related_files.append(p)
             result.steps += 1
+            related_search_ran = True
 
         # 4) 找测试文件
         result.test_files = self._find_test_files(result.files_modified)
         result.test_coverage_map = self._map_test_coverage(result.files_modified)
+        result.test_coverage_basis = self._test_coverage_basis(result.files_modified)
         result.steps += 1
 
         # 5) 读关键文件内容（含截断）
         # Test files rank ABOVE the grepped "related" files: knowing whether the
         # change is covered matters more than reading whichever files happened to
         # share a keyword.
-        priority = result.files_modified + result.test_files + result.related_files[:10]
-        priority = list(dict.fromkeys(priority))[: self.max_files_read]
-        if priority:
-            result.file_contents, truncated = self._read_key_files(priority)
-            result.truncated = truncated
+        priority = self._prioritize_context_files(result)
+        (result.file_contents, result.context_budget,
+         result.file_context, result.truncated) = self._build_key_files(
+             priority, diff_hunks)
         result.steps += 1
 
         # 6) 调用链追踪（简单函数级 def / call）
+        call_chain_ran = False
         if result.files_modified and max_steps > result.steps:
-            result.call_chain = self._trace_call_chain(result.files_modified)
+            (result.call_chain,
+             result.call_chain_truncated) = self._trace_call_chain_bounded(
+                result.files_modified)
             result.steps += 1
+            call_chain_ran = True
 
         # 7) root_hint：从 diff 抽出函数名 + 关键词，提示 reviewer 关注
         result.root_hint = self._build_root_hint(pr_diff, result.keywords)
         result.steps += 1
+
+        # risk_signals must exist before the caveat builder: its warning is
+        # gated on them (and tells reviewers they are hints, not findings).
+        result.risk_signals = self._build_risk_signals(result)
+        result.evidence_caveats = self._build_evidence_caveats(
+            result, call_chain_ran=call_chain_ran,
+            related_search_ran=related_search_ran)
 
         return result
 
@@ -677,54 +737,331 @@ class ExplorerSubAgent:
             mapping[src] = sorted(found)
         return mapping
 
-    def _read_key_files(self, files: List[str]) -> Tuple[Dict[str, str], bool]:
+    @staticmethod
+    def _test_coverage_basis(source_files: List[str]) -> Dict[str, str]:
+        """Whether a file's coverage map was actually analyzed (Python) or not."""
+        return {
+            src: ("python_import_or_filename" if str(src).endswith(".py")
+                  else "not_analyzed")
+            for src in source_files
+        }
+
+    @staticmethod
+    def _prioritize_context_files(result: ExplorationResult) -> List[str]:
+        """Order what survives the context budget without changing the diff order.
+
+        Review evidence should follow the change's risk surface, not the order
+        git happened to print files. In particular, an early README must not
+        consume the whole char budget before changed Python modules are read.
+
+        Tiers: changed source -> changed tests -> discovered tests -> changed
+        docs -> keyword-related files. Deterministic and file-name based only.
+        """
+        changed = list(result.files_modified)
+        changed_source = [p for p in changed
+                          if not _is_doc_path(p) and not is_test_path(p)]
+        changed_tests = [p for p in changed
+                         if not _is_doc_path(p) and is_test_path(p)]
+        changed_docs = [p for p in changed if _is_doc_path(p)]
+        discovered_tests = [p for p in result.test_files
+                            if p not in changed]
+        return list(dict.fromkeys(
+            changed_source + changed_tests + discovered_tests
+            + changed_docs + result.related_files[:10]
+        ))
+
+    def _build_key_files(
+        self,
+        candidates: List[str],
+        hunks_by_file: Optional[Dict[str, List[Hunk]]] = None,
+    ) -> Tuple[Dict[str, str], Dict[str, Any], Dict[str, List[Dict[str, Any]]], bool]:
+        """Read bounded, line-range-aware context for the reviewer.
+
+        Returns (file_contents, context_budget, file_context, truncated).
+        `file_contents` values may be excerpts: `file_context` is the authority
+        on which 1-based line ranges they actually contain. Only content omitted
+        because of a limit sets `truncated`; a normal hunk excerpt is recorded in
+        snippet_files instead and is not a budget failure.
+        """
+        hunks_by_file = hunks_by_file or {}
+        ordered = list(dict.fromkeys(str(p) for p in candidates if p))
+        max_files = max(0, int(self.max_files_read))
+        selected = ordered[:max_files]
+        omitted: List[str] = list(ordered[max_files:])
+        unreadable: List[str] = []
+
         contents: Dict[str, str] = {}
-        truncated = False
-        for rel in files:
-            if not self.repo_path:
+        file_context: Dict[str, List[Dict[str, Any]]] = {}
+        included: List[str] = []
+        truncated_files: List[str] = []
+        snippet_files: List[str] = []
+        aligned_sides: Dict[str, str] = {}
+        used = 0
+        total_budget = max(0, int(self.max_total_file_chars))
+        per_file_budget = max(0, int(self.max_file_bytes))
+
+        for rel in selected:
+            remaining = total_budget - used
+            if remaining <= 0:
+                omitted.append(rel)
                 continue
             fp = self.repo_path / rel
             try:
                 if not fp.exists() or not fp.is_file():
+                    unreadable.append(rel)
                     continue
-                size = fp.stat().st_size
-                if size > 1_000_000:  # 跳过超大文件
+                if fp.stat().st_size > 1_000_000:  # 跳过超大文件
+                    unreadable.append(rel)
                     continue
                 text = fp.read_text(errors="replace")
-                if len(text) > self.max_file_bytes:
-                    text = text[: self.max_file_bytes] + "\n... (truncated)"
-                    truncated = True
-                contents[rel] = text
             except Exception:
+                unreadable.append(rel)
                 continue
+
+            hunks = hunks_by_file.get(rel) or []
+            excerpt = build_file_excerpt(
+                rel, text, hunks,
+                max_chars=min(per_file_budget, remaining),
+                full_file_max_lines=self.full_file_max_lines,
+            )
+            if not excerpt.ranges:
+                if not text:
+                    # An existing empty file is readable context, not a budget
+                    # omission: it must not flip truncated through omitted_files.
+                    contents[rel] = ""
+                    file_context[rel] = []
+                    included.append(rel)
+                    continue
+                # No complete line fitted in the remaining budget. It
+                # contributes nothing the reviewer can cite.
+                omitted.append(rel)
+                continue
+            contents[rel] = excerpt.text
+            file_context[rel] = excerpt.ranges
+            included.append(rel)
+            used += len(excerpt.text)
+            if excerpt.snippet:
+                snippet_files.append(rel)
+            if excerpt.truncated:
+                truncated_files.append(rel)
+            # Only snippet files actually depend on knowing which diff side the
+            # worktree is on; small files are sent whole and need no such caveat.
+            if excerpt.snippet:
+                aligned_sides[rel] = excerpt.side
+
+        omitted = [rel for rel in ordered if rel in set(omitted)]
+        unreadable = [rel for rel in ordered if rel in set(unreadable)]
+        truncated = bool(omitted or truncated_files)
+        budget: Dict[str, Any] = {
+            "max_files": max_files,
+            "max_file_chars": per_file_budget,
+            "max_total_chars": total_budget,
+            "candidate_files": len(ordered),
+            "priority_order": ["changed_source", "changed_tests",
+                               "discovered_tests", "changed_docs", "related"],
+            "included_files": included,
+            "omitted_files": omitted,
+            "unreadable_files": unreadable,
+            "truncated_files": truncated_files,
+            "snippet_files": snippet_files,
+            "used_chars": used,
+            "aligned_sides": aligned_sides,
+            "truncated": truncated,
+        }
+        return contents, budget, file_context, truncated
+
+    def _read_key_files(self, files: List[str]) -> Tuple[Dict[str, str], bool]:
+        """Backward-compatible wrapper: contents + truncated flag only."""
+        contents, _budget, _file_context, truncated = self._build_key_files(files)
         return contents, truncated
 
-    def _trace_call_chain(self, files: List[str]) -> List[Dict[str, str]]:
-        """在每个修改文件里找 def 名称 + 调用名称，做简单 mapping"""
+    def _trace_call_chain_bounded(
+        self, files: List[str],
+    ) -> Tuple[List[Dict[str, str]], bool]:
+        """Same-file call hints (Python AST, regex fallback), deduped and bounded."""
         chain: List[Dict[str, str]] = []
+        truncated = False
+        builtins = set(dir(_builtins_mod)) | {"self", "cls", "import"}
         for rel in files:
+            if _is_doc_path(rel):
+                continue
             fp = self.repo_path / rel
             try:
                 content = fp.read_text(errors="replace")
             except Exception:
                 continue
-            defs = re.findall(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", content, re.MULTILINE)
-            calls = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", content)
-            for c in calls[:15]:
+            tree = None
+            if rel.endswith(".py"):
+                try:
+                    tree = ast.parse(content)
+                except Exception:
+                    # SyntaxError, ValueError (e.g. NUL bytes), RecursionError…:
+                    # fall back to the regex scanner rather than failing the file.
+                    tree = None
+            if tree is not None:
+                defs = {n.name for n in ast.walk(tree)
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                occurrences = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call):
+                        fn = node.func
+                        if isinstance(fn, ast.Name):
+                            name = fn.id
+                        elif isinstance(fn, ast.Attribute):
+                            name = fn.attr
+                        else:
+                            continue
+                        occurrences.append((node.lineno, node.col_offset, name))
+                occurrences.sort()
+                calls = [name for _, _, name in occurrences]
+            else:
+                # Regex fallback for non-Python files or unparseable Python.
+                defs = re.findall(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", content, re.MULTILINE)
+                calls = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", content)
+            candidates: List[Tuple[str, bool]] = []
+            seen: set = set()
+            # Filter and dedupe first, then let the room check flag truncation.
+            # Slicing raw calls[:15] first let builtin/self repeats hide real
+            # candidates without ever setting call_chain_truncated.
+            for c in calls:
                 # 过滤掉 self.xxx / builtins
-                if c in {"self", "cls", "print", "len", "range", "str", "int", "dict",
-                         "list", "set", "tuple", "open", "isinstance", "hasattr",
-                         "getattr", "setattr", "super", "type"}:
+                if c in builtins:
                     continue
-                if c in defs:
+                key = (c, c in defs)
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append((c, c in defs))
+            if not candidates:
+                continue
+            already = len([e for e in chain if e.get("file") == rel])
+            room = min(MAX_CALL_CHAIN_PER_FILE - already,
+                       MAX_CALL_CHAIN_ENTRIES - len(chain))
+            if len(candidates) > max(0, room):
+                truncated = True
+            for c, is_defined in candidates[:max(0, room)]:
+                if is_defined:
                     chain.append({
                         "file": rel,
                         "function": c,
                         "defined_in": rel,
+                        "confidence": "inferred",
+                        "basis": "same_file_name_match",
                     })
                 else:
-                    chain.append({"file": rel, "function": c, "defined_in": "?"})
-        return chain
+                    chain.append({
+                        "file": rel,
+                        "function": c,
+                        "defined_in": "?",
+                        "confidence": "unresolved",
+                        "basis": "call_site_only",
+                    })
+        return chain, truncated
+
+    def _trace_call_chain(self, files: List[str]) -> List[Dict[str, str]]:
+        """Backward-compatible view; callers that need the truncation flag use
+        `_trace_call_chain_bounded`."""
+        return self._trace_call_chain_bounded(files)[0]
+
+    def _build_evidence_caveats(
+        self, result: ExplorationResult, *,
+        call_chain_ran: bool, related_search_ran: bool,
+    ) -> List[str]:
+        """Turn known blind spots into concise, reviewer-visible warnings."""
+        caveats: List[str] = []
+        if result.files_modified:
+            caveats.append(
+                "test_coverage_map is Python-only (import scan + filename conventions); "
+                "test_coverage_basis='not_analyzed' or an empty Python entry means "
+                "unknown, not proof that tests are absent."
+            )
+            if call_chain_ran:
+                cap = (f"capped at {MAX_CALL_CHAIN_PER_FILE} unique entries/file and "
+                       f"{MAX_CALL_CHAIN_ENTRIES} total")
+                if result.call_chain_truncated:
+                    cap += " (truncated for this run)"
+                caveats.append(
+                    "call_chain is same-file name matching only (Python AST; "
+                    "regex fallback for non-Python/unparseable files) (" + cap +
+                    "): confidence='inferred' is a heuristic match and "
+                    "confidence='unresolved' (defined_in='?') means unknown, not absent."
+                )
+            else:
+                caveats.append(
+                    "call_chain was not computed (step budget exhausted or no remaining "
+                    "steps); caller/callee relationships are unknown, not absent."
+                )
+        if result.keywords and not related_search_ran:
+            caveats.append(
+                "related_files: keyword grep was skipped (step budget exhausted); "
+                "related files may be missing."
+            )
+        sides = result.context_budget.get("aligned_sides") or {}
+        unknown = sorted(p for p, s in sides.items() if s == "unknown")
+        if unknown:
+            shown = ", ".join(unknown[:5]) + (" ..." if len(unknown) > 5 else "")
+            caveats.append(
+                f"context: hunk alignment is unknown for {shown}; excerpts use old-side "
+                "diff lines and may be offset in this worktree."
+            )
+        unreadable = result.context_budget.get("unreadable_files") or []
+        if unreadable:
+            shown = ", ".join(unreadable[:5]) + (" ..." if len(unreadable) > 5 else "")
+            caveats.append(
+                f"context: {len(unreadable)} file(s) were unreadable ({shown}) — missing, "
+                "over 1 MB, or a read error; their content is unknown. The candidate diff "
+                "remains authoritative."
+            )
+        if result.truncated:
+            caveats.append(
+                "file_contents is truncated or some candidate files were omitted by "
+                "context_budget; see file_context and context_budget. Missing material "
+                "is not evidence of absence."
+            )
+        if result.risk_signals:
+            caveats.append(
+                "risk_signals are low-confidence reading-order hints only, not findings; "
+                "missing signals mean no signal, not safe."
+            )
+        return caveats
+
+    def _build_risk_signals(self, result: ExplorationResult) -> List[Dict[str, Any]]:
+        """Transparent counts only — no opaque aggregate score."""
+        signals: List[Dict[str, Any]] = []
+        unmapped: List[str] = []
+        for path in result.files_modified:
+            if path in result.test_files or is_test_path(path):
+                continue
+            if result.test_coverage_basis.get(path) != "python_import_or_filename":
+                continue
+            if not result.test_coverage_map.get(path):
+                unmapped.append(path)
+        if unmapped:
+            signals.append({
+                "name": "unmapped_changed_files",
+                "count": len(unmapped),
+                "files": unmapped,
+                "basis": "test_coverage_map",
+                "confidence": "low",
+            })
+
+        unresolved = [e for e in result.call_chain
+                      if e.get("confidence") == "unresolved"
+                      and not _is_doc_path(e.get("file", ""))]
+        if unresolved:
+            files: List[str] = []
+            for entry in unresolved:
+                path = entry.get("file")
+                if path and path not in files:
+                    files.append(path)
+            signals.append({
+                "name": "unresolved_call_sites",
+                "count": len(unresolved),
+                "files": files,
+                "basis": "same_file_name_scan",
+                "confidence": "low",
+            })
+        return signals
 
     def _build_root_hint(self, pr_diff: str, keywords: List[str]) -> List[str]:
         """给 reviewer 的快速 hint：从 diff 里抽出函数名 + 涉及到的关键词"""

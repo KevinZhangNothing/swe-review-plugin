@@ -4,6 +4,7 @@ swe-review CLI - 不依赖外部 LLM 库也能本地跑通
 子命令：
   list-tools           列出已安装的 adapter + 健康状态
   install-skills       把 swe-review SKILL.md 安装到 ~/.agents/skills/swe-review-*/
+  preview              零模型预检：会审文件、分片、规则与 token 估算
   review               对一段 diff 执行 review
   revise               对一段 diff 执行 revise
   loop                 执行 review_guided / best_of_n / hybrid
@@ -137,7 +138,8 @@ async def _cmd_review(args) -> None:
                         shard_large_diffs=args.shard,
                         shard_budget_chars=args.shard_budget,
                         shard_concurrency=args.shard_concurrency,
-                        verify_findings=args.verify_findings)
+                        verify_findings=args.verify_findings,
+                        max_tokens_budget=args.max_tokens_budget)
     res = await skill.execute(
         issue=args.issue,
         pr_title=args.pr_title or "",
@@ -149,6 +151,16 @@ async def _cmd_review(args) -> None:
         deep=args.deep,
     )
     _emit(res.payload)
+
+
+async def _cmd_preview(args) -> None:
+    from .preview import build_review_preview
+    out = build_review_preview(
+        _read(args.pr_diff), repo_path=args.repo_path,
+        shard_large_diffs=args.shard,
+        shard_budget_chars=args.shard_budget,
+    )
+    _emit(out)
 
 
 async def _cmd_revise(args) -> None:
@@ -181,7 +193,8 @@ async def _cmd_loop(args) -> None:
                          shard_large_diffs=args.shard,
                          shard_budget_chars=args.shard_budget,
                          shard_concurrency=args.shard_concurrency,
-                         verify_findings=args.verify_findings)
+                         verify_findings=args.verify_findings,
+                         max_tokens_budget=args.max_tokens_budget)
     revise = ReviseSkill(tool_adapter=tool, prompt_style=args.prompt_style,
                           feedback_level=args.feedback_level,
                           max_regen_attempts=args.max_regen_attempts,
@@ -319,6 +332,17 @@ def _add_verify_findings_arg(p) -> None:
                         "context (engineering style only; one extra adapter "
                         "call per candidate; refuted candidates are removed "
                         "and audited).")
+
+
+def _add_token_budget_arg(p) -> None:
+    p.add_argument(
+        "--max-tokens-budget",
+        type=lambda v: _positive_int(v, 0, 1_000_000_000), default=None,
+        help="soft per-review token ceiling (chars/4 estimate before dispatch, "
+             "reconciled with adapter-reported usage after each call). Files "
+             "that do not fit are marked failed(budget_exhausted), coverage "
+             "becomes incomplete, and approval is withheld. 0/unset = unlimited; "
+             "a dispatched call can overshoot the soft ceiling.")
 
 
 def _add_build_check_args(p) -> None:
@@ -461,7 +485,17 @@ def build_parser() -> argparse.ArgumentParser:
                             "(decision:{recommendation,confidence}, "
                             "defects[].location as {path,start_line,end_line}).")
     _add_verify_findings_arg(p_rev)
+    _add_token_budget_arg(p_rev)
     p_rev.set_defaults(handler=_cmd_review)
+
+    p_pre = sub.add_parser(
+        "preview",
+        help="zero-model preflight: files, shards, rules and token estimate",
+    )
+    p_pre.add_argument("--pr-diff", required=True, help="path or '-' for stdin")
+    p_pre.add_argument("--repo-path", default=".")
+    _add_shard_args(p_pre)
+    p_pre.set_defaults(handler=_cmd_preview)
 
     p_rvs = sub.add_parser("revise", help="revise a candidate PR by review feedback")
     _add_change_identity_args(p_rvs)
@@ -500,6 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_loop.add_argument("--prompt-style", default="engineering",
                         choices=["engineering", "concise", "detailed"])
     _add_verify_findings_arg(p_loop)
+    _add_token_budget_arg(p_loop)
     p_loop.add_argument("--feedback-level", default="full_feedback",
                         choices=["full_feedback", "minimal_feedback", "baseline"])
     p_loop.add_argument("--max-regen-attempts",

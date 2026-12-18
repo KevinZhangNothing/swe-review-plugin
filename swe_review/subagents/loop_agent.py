@@ -438,6 +438,38 @@ class LoopSubAgent:
                     for e in outstanding_blockers
                 ]
 
+            # Budget exhaustion leaves files without a review: never present
+            # that as an ordinary "request changes and no defects" — stop
+            # explicitly, retaining the partial findings in iteration payloads.
+            manifest = rev.get("review_manifest") or {}
+            budget_failures = [
+                f for f in (manifest.get("failed") or [])
+                if isinstance(f, dict) and f.get("class") == "budget_exhausted"
+            ]
+            if budget_failures:
+                failed = [f for f in (manifest.get("failed") or [])
+                          if isinstance(f, dict)]
+                paths = list(dict.fromkeys(
+                    str(f.get("path") or "<diff>") for f in failed))
+                listed = ", ".join(paths[:6])
+                if len(paths) > 6:
+                    listed += f" ... (+{len(paths) - 6} more)"
+                return LoopResult(
+                    success=False,
+                    final_decision="review_incomplete",
+                    final_pr_diff=current_pr.get("diff", ""),
+                    total_iterations=len(iterations),
+                    iterations=iterations,
+                    resolve_rate=0.0,
+                    token_usage_total=token_total,
+                    strategy="review_guided",
+                    executed_strategy="review_guided",
+                    verification_status="not_run",
+                    message=("token budget exhausted; review coverage incomplete "
+                             f"({len(paths)} file(s) not reviewed: {listed}); "
+                             "partial review results retained in the iteration audit"),
+                )
+
             # Completely unparseable review output carries no actionable feedback;
             # blind revision cannot converge — stop early with an explicit verdict.
             # (truncated_repair alone still holds partial findings, so it goes

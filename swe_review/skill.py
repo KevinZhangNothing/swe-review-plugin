@@ -177,7 +177,8 @@ class ReviewSkill:
                  shard_budget_chars: int = DEFAULT_SHARD_BUDGET_CHARS,
                  shard_concurrency: int = DEFAULT_SHARD_CONCURRENCY,
                  verify_findings: bool = False,
-                 verify_max_findings: int = DEFAULT_VERIFY_MAX_FINDINGS):
+                 verify_max_findings: int = DEFAULT_VERIFY_MAX_FINDINGS,
+                 max_tokens_budget: Optional[int] = None):
         self.tool = tool_adapter or BaseAdapter()
         self.explore_skill = explore_skill or ExploreSkill()
         self.analyze_skill = analyze_skill or AnalyzeSkill()
@@ -193,6 +194,7 @@ class ReviewSkill:
             shard_concurrency=shard_concurrency,
             verify_findings=verify_findings,
             verify_max_findings=verify_max_findings,
+            max_tokens_budget=max_tokens_budget,
         )
 
     async def execute(

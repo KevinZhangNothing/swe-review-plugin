@@ -93,6 +93,14 @@ print(result.payload)
 
 **分数门槛已代码化**：`approve` / `approve_with_suggestions` 的 `total_score < 80` 会被强制降为 `request_changes` 并写 `summary.decision_gate`（无 `total_score` 的 legacy payload 保持原容忍行为）。
 
+## 覆盖账本（`review_manifest`）与 token 预算（`--max-tokens-budget`）
+
+每次 review 顶层都有 `review_manifest`：`selected` / `completed` / `failed[{path,class,reason}]` / `excluded[{path,reason}]` / `complete` / `terminal_state` / `coverage_rate`。`failed[].class` 为 `parse_error` / `shard_error` / `truncated_response` / `budget_exhausted` / `not_reviewed`。`complete=false` 时 `_enforce_coverage_gate` 会把批准强制降为 `request_changes` 并写 `summary.coverage_gate` —— 不要把 `decision` 单独当作覆盖完整的证明。当前 reviewer 不按路径排除文件，`excluded` 为空；规则文件的跳过看 `preview.rules.skipped`。
+
+`--max-tokens-budget N`（review / loop，软上限，默认不限）按 chars/4 在调用前预留估算、返回后按适配器报告的 `total_tokens` 结算；装不下的分片不派发且该文件的失败类是 `budget_exhausted`，已完成 findings 保留。预算耗尽时 `loop` 以 `final_decision="review_incomplete"` 停止（`message` 带未审文件数），不会继续盲修。
+
+`swe-review preview --pr-diff ... --repo-path ...` 是零模型预检：会审文件、分片计划、适用规则与被修改而跳过的规则（带原因）和 token 下界。`preview.files.selected` 与 review manifest 的 `selected` 同源。
+
 ## 可选：上轮 P0/P1 核销闸门（`prior_findings`）
 
 `review` 直调可以传 `prior_findings=[...]`（loop 会自动维护并传入）。它们**不会**进入主 review prompt——主 review 仍是独立 fresh review。只有本轮 review 给出 approve / approve_with_suggestions 时，才对本轮之前尚未核销的每条 P0/P1 各开一次 fresh-context closure 调用，只看当前 diff/context：

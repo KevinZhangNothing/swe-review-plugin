@@ -305,6 +305,24 @@ def system_prompt(languages: Optional[Iterable[str]] = None) -> str:
         "用户消息中。禁止输出 <tool_call>、函数调用、todo list 或任何工具请求；"
         "如果上下文不足，基于已有材料评审并在 confidence 中体现不确定性。"
         "你的整个回复必须且只能是符合输出契约的 JSON 对象。\n\n"
+        "# Explorer 证据契约（读取 Repository Context 前必读）\n"
+        "- `file_contents` 只包含 `file_context[path]` 标出的行区间：`kind=\"full\"` 才是全文，"
+        "`kind=\"changed\"` 是 hunk 邻近片段。未展示的行不等于不存在；不得据此断言无调用者、"
+        "无测试或无相关代码。\n"
+        "- 精确变更行看候选 diff 的 `@@` 头；`file_context` 的行号对应本次读取的 worktree "
+        "版本；采用片段的文件会在 `context_budget.aligned_sides[path]` 标明 old/new/unknown，"
+        "说明它匹配 diff 哪侧。\n"
+        "- `context_budget` 给出 max_files / max_file_chars / max_total_chars、"
+        "included_files / omitted_files / unreadable_files / truncated_files / snippet_files "
+        "与 used_chars。`unreadable_files` 是缺失/超过 1 MB/读取失败的文件，"
+        "其内容未知；任何被省略的内容都不能当反证。\n"
+        "- `evidence_caveats` 是本次探索的已知盲区。`test_coverage_basis` 为 "
+        "`not_analyzed` 或空映射时只是未知，不是“没有测试”。\n"
+        "- `call_chain` 每条有 confidence（`inferred` = 同文件名字匹配，`unresolved` = 只有调用点）"
+        "与 basis；`defined_in: \"?\"` 是未知，不是不存在。它只扫同文件且有每文件/总计上限，"
+        "可能截断（`call_chain_truncated`）。\n"
+        "- `risk_signals` 只是低置信度阅读顺序提示（如 `unmapped_changed_files`），不是 Finding、"
+        "不是缺陷证据；缺少信号也不等于安全。\n\n"
         "你的职责不是修复 Bug，也不是验证某个 Bug 是否已经解决，而是从**软件工程质量、"
         "设计合理性、长期可维护性和工程风险**的角度，对一次代码变更进行独立、客观、"
         "证据驱动的审查。\n\n"
@@ -809,6 +827,10 @@ def user_prompt(
     # the JSON (that would spend the context budget twice and bury the rules).
     context_for_json = dict(repo_context or {})
     context_for_json.pop("review_rules", None)
+    # The full diff already carries every @@ hunk header, so the structured
+    # changed_regions map is duplicate prompt weight (12k chars on a 28-file
+    # diff measured here). It stays on ExplorationResult for API/tooling use.
+    context_for_json.pop("changed_regions", None)
     ctx_json = truncate_json_text(
         json.dumps(context_for_json, indent=2, ensure_ascii=False)
     )
@@ -1032,7 +1054,7 @@ def _focused_diff_for_finding(
 
 
 def _verifier_context(repo_context: Dict[str, Any]) -> Dict[str, Any]:
-    """Drop project-rule files from candidate/closure verifier prompts.
+    """Drop project-rule files and the redundant hunk map from verifier prompts.
 
     They are neutralized and rendered separately in the main review prompt;
     repeating up to 16k of repository rule text for every candidate/prior call
@@ -1042,7 +1064,7 @@ def _verifier_context(repo_context: Dict[str, Any]) -> Dict[str, Any]:
     return {
         key: value for key, value in (repo_context or {}).items()
         if key not in ("review_rules", "review_rules_truncated",
-                       "review_rules_skipped")
+                       "review_rules_skipped", "changed_regions")
     }
 
 
